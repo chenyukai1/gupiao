@@ -1,0 +1,39 @@
+# ===== 数据库 (体积过大,本地持有,不进仓库) =====
+a_stock.db
+a_stock.db-wal
+a_stock.db-shm
+*.db
+*.db-wal
+*.db-shm
+
+# ===== 生成的报告 / 截图 (产物,不入库) =====
+*.xlsx
+*.png
+*.jpg
+*.jpeg
+*.csv
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# ===== IDE / 编辑器 =====
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 其它 =====
+.qoder/
