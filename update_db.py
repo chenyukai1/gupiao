@@ -24,6 +24,8 @@ import math
 import argparse
 import datetime
 
+import tickflow_fetch as tf
+
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "a_stock.db")
 KLINE_FIELDS = "date,code,open,high,low,close,volume,amount,adjustflag,turn,pctChg"
 ADJUST_FLAG = "2"
@@ -89,141 +91,119 @@ def show_status(conn):
 # ═══════════════════════════════════════════════════
 
 def update_kline(conn):
-    """更新K线数据: 拉取最新交易日全市场K线 + 补录新股"""
+    """更新K线数据: 通过 TickFlow 批量拉取最新交易日全市场K线 + 补录新股"""
     print_banner("K线数据更新")
 
     # 1. 确定更新范围
-    max_date = conn.execute("SELECT MAX(date) FROM kline_daily").fetchone()[0]
     today = datetime.date.today().strftime("%Y-%m-%d")
+    # 增量起点取「多数股票的最新日期」(众数), 而非全局 MAX —— 避免少数
+    # 股票已是今天导致其余几千只无法补齐 (它们停在更早的日期)。
+    max_date = conn.execute(
+        "SELECT date FROM kline_daily GROUP BY date ORDER BY COUNT(*) DESC, date DESC LIMIT 1"
+    ).fetchone()[0]
 
     if max_date == today:
         print(f"  K线已是最新 ({max_date})，无需更新")
         return
 
-    start_date = max_date  # 从最新日期的下一天开始 (baostock 不含 start)
-    print(f"  本地最新: {max_date}")
-    print(f"  更新到:   {today}")
+    print(f"  本地最新交易日: {max_date}")
+    print(f"  更新到:         {today}")
 
-    # 2. 登录 baostock
-    print("  连接 baostock...")
-    lg = bs.login()
-    if lg.error_code != '0':
-        print(f"  登录失败: {lg.error_msg}")
+    # 2. 获取全市场股票列表: 直接用库内 stock_info (含名称/上市日),
+    #    不再依赖 baostock —— query_stock_basic() 偶发卡住, 且库内信息已完整。
+    print("  读取库内股票列表...")
+    all_codes = [
+        (r[0], r[1], r[2])
+        for r in conn.execute("SELECT code, name, ipo_date FROM stock_info").fetchall()
+    ]
+    print(f"  共 {len(all_codes)} 只A股")
+
+    # 3. 检测新股 (本地 kline_daily 没有的) -> 需补全历史
+    existing_codes = {r[0] for r in conn.execute("SELECT DISTINCT code FROM kline_daily").fetchall()}
+    new_codes = [c for c, n, d in all_codes if c not in existing_codes]
+    old_codes = [c for c, n, d in all_codes if c in existing_codes]
+
+    if new_codes:
+        print(f"\n  发现 {len(new_codes)} 只新股, 将补全历史K线")
+
+    # 4. 初始化 TickFlow 客户端 (免费服务)
+    print("  连接 TickFlow 免费服务...")
+    try:
+        client = tf.TickFlowClient()
+    except Exception as e:
+        print(f"  TickFlow 初始化失败: {e}")
         return
 
-    # 3. 获取全市场股票列表
-    print("  获取股票列表...")
-    rs = bs.query_stock_basic()
-    all_codes = []
-    while rs.next():
-        row = rs.get_row_data()
-        code, name, ipo_date, out_date, stock_type, status = row
-        if status == "1" and stock_type == "1":
-            all_codes.append((code, name, ipo_date))
-    print(f"  baostock 共 {len(all_codes)} 只A股")
-
-    # 4. 检测新股 (本地没有的)
-    existing_codes = {r[0] for r in conn.execute("SELECT DISTINCT code FROM kline_daily").fetchall()}
-    new_stocks = [(c, n, d) for c, n, d in all_codes if c not in existing_codes]
-
-    if new_stocks:
-        print(f"\n  发现 {len(new_stocks)} 只新股, 补全历史K线:")
-        for code, name, ipo in new_stocks[:5]:
-            print(f"    {code} {name} (上市: {ipo})")
-        if len(new_stocks) > 5:
-            print(f"    ... 等 {len(new_stocks)} 只")
-
-    # 5. 拉取增量数据 (已有股票: 只拉新日期)
-    print(f"\n  拉取增量K线 ({start_date} → {today})...")
     total_rows = 0
     total_stocks = 0
     t_start = time.time()
-    batch_rows = []
 
-    for i, (code, name, ipo) in enumerate(all_codes, 1):
-        # 新股从上市日开始, 老股从 max_date 开始
-        sd = ipo if code in [n[0] for n in new_stocks] else start_date
+    def fetch_group(bs_codes, start_date, count, label):
+        """并发拉取一组股票并写库 (单股接口 + 线程池, 受60/min限流)
 
-        try:
-            rs = bs.query_history_k_data_plus(
-                code, KLINE_FIELDS,
-                start_date=sd, end_date=today,
-                frequency="d", adjustflag=ADJUST_FLAG,
-            )
-            rows = []
-            while rs.next():
-                row = rs.get_row_data()
-                try:
-                    rows.append((
-                        row[1], row[0],
-                        float(row[2]) if row[2] else 0,
-                        float(row[5]) if row[5] else 0,
-                        float(row[3]) if row[3] else 0,
-                        float(row[4]) if row[4] else 0,
-                        float(row[6]) if row[6] else 0,
-                        float(row[7]) if row[7] else 0,
-                        row[8],
-                        float(row[9]) if row[9] else 0,
-                        float(row[10]) if row[10] else 0,
-                    ))
-                except (ValueError, IndexError):
-                    continue
-        except Exception:
-            continue
+        采用「先并发拉完, 边到边攒, 定期落库」: 进度回调只负责日志,
+        结果由 fetch_many 统一返回, 在主线程按 50 只一批写库。
+        """
+        nonlocal total_rows, total_stocks
+        if not bs_codes:
+            return
+        tf_map = {tf.bs_to_tf(c): c for c in bs_codes}
+        tf_symbols = list(tf_map.keys())
+        print(f"\n  {label}: {len(tf_symbols)} 只 (每批{tf.BATCH_SIZE}只, 免费服务)")
 
-        if rows:
-            batch_rows.extend(rows)
-            total_stocks += 1
+        n = len(tf_symbols)
 
-        # 批量提交 (每500只)
-        if i % 500 == 0 and batch_rows:
+        def on_progress(done, total, sym, ok):
+            if done % 100 == 0 or done == total:
+                elapsed = time.time() - t_start
+                speed = done / elapsed if elapsed > 0 else 0
+                eta = (total - done) / speed / 60 if speed > 0 else 0
+                print(f"    拉取进度 [{done}/{total}] {speed:.0f}只/秒, "
+                      f"已耗时 {elapsed/60:.1f}分, 剩余约 {eta:.0f}分钟")
+
+        data = client.fetch_many(
+            tf_symbols, start_date=start_date, end_date=today,
+            count=count, on_progress=on_progress,
+        )
+
+        # 拉取完成, 批量转换并落库 (每 50 只提交一次)
+        buf = []
+        for tf_sym, ck in data.items():
+            bs_code = tf_map.get(tf_sym)
+            if not bs_code or not ck:
+                continue
+            rows = tf.compact_to_rows(bs_code, ck, adjust_flag=ADJUST_FLAG)
+            if rows:
+                buf.extend(rows)
+                total_stocks += 1
+            if len(buf) >= 5000:
+                conn.executemany("""
+                    INSERT OR REPLACE INTO kline_daily
+                    (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """, buf)
+                conn.commit()
+                total_rows += len(buf)
+                buf.clear()
+        if buf:
             conn.executemany("""
                 INSERT OR REPLACE INTO kline_daily
                 (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            """, batch_rows)
+            """, buf)
             conn.commit()
-            total_rows += len(batch_rows)
-            batch_rows = []
+            total_rows += len(buf)
 
-        # 进度
-        if i % 1000 == 0:
-            elapsed = time.time() - t_start
-            speed = i / elapsed if elapsed > 0 else 0
-            eta = (len(all_codes) - i) / speed if speed > 0 else 0
-            print(f"    [{i}/{len(all_codes)}] {speed:.0f}只/秒, "
-                  f"已写入 {total_rows + len(batch_rows):,} 条, "
-                  f"剩余 {eta/60:.0f}分钟")
-
-        time.sleep(0.15)
-
-    # 最后一批
-    if batch_rows:
-        conn.executemany("""
-            INSERT OR REPLACE INTO kline_daily
-            (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?)
-        """, batch_rows)
-        conn.commit()
-        total_rows += len(batch_rows)
-
-    # 更新 stock_info
-    for code, name, ipo in all_codes:
-        market = "sh" if code.startswith("sh.") else "sz"
-        conn.execute("""
-            INSERT OR REPLACE INTO stock_info (code, name, market, ipo_date, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (code, name, market, ipo, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-    conn.commit()
-
-    bs.logout()
+    # 5. 老股增量 (从 max_date 起) + 新股全量 (count 取上限)
+    fetch_group(old_codes, start_date=max_date, count=tf.MAX_COUNT, label="增量更新(老股)")
+    fetch_group(new_codes, start_date=None, count=tf.MAX_COUNT, label="补全历史(新股)")
 
     elapsed = time.time() - t_start
     print(f"\n  K线更新完成! 耗时 {elapsed/60:.1f} 分钟")
     print(f"    写入记录: {total_rows:,} 条")
     print(f"    涉及股票: {total_stocks} 只")
-    if new_stocks:
-        print(f"    新增股票: {len(new_stocks)} 只")
+    if new_codes:
+        print(f"    新增股票: {len(new_codes)} 只")
 
 
 # ═══════════════════════════════════════════════════

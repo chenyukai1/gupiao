@@ -21,6 +21,8 @@ from flask import Flask, render_template, jsonify, request, send_file
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import techlib
 import multi_strategy as ms
+import personal_strategy_backtest as psb
+import tickflow_fetch as tf
 
 app = Flask(__name__)
 
@@ -37,6 +39,9 @@ cache = {
     "max_date": "",
     "stats": {},
     "error": "",
+    # P4 历史上榜统计 (后台预算)
+    "p4_history": None,          # {"dates":[...], "picks":{date:set(codes)}, "score":{date:{code:score}}, "meta":{code:{name,industry}}}
+    "p4_history_status": "idle", # idle / loading / ready / error
 }
 
 # ── 数据库更新状态 ──
@@ -50,6 +55,10 @@ update_state = {
     "message": "",        # 状态消息
     "log": [],            # 日志列表
 }
+
+# ── 自动更新调度器 ──
+scheduler = None
+AUTO_UPDATE_ENABLED = True   # 工作日15:30自动更新
 
 
 def code_to_fund(code):
@@ -70,14 +79,18 @@ def screen_data():
         kline_data = ms.load_kline_data(conn)
         name_map, ind_map, st_set = ms.load_stock_info(conn)
         fund_map = ms.load_fundamentals(conn)
-        conn.close()
 
         cache["name_map"] = name_map
         cache["ind_map"] = ind_map
 
-        # Phase 2: 指标预计算
-        indicators = ms.compute_all_indicators(kline_data, fund_map, st_set, name_map)
+        # Phase 2: 指标 (优先读预计算表, 没有才重算并落盘)
+        indicators = ms.load_indicators_from_db(conn, max_date)
+        if indicators is None:
+            print("  预计算表无数据, 重新计算指标...")
+            indicators = ms.compute_all_indicators(kline_data, fund_map, st_set, name_map)
+            ms.save_indicators_to_db(conn, indicators, max_date)
         cache["indicators"] = indicators
+        conn.close()
 
         # Phase 3: 策略筛选
         STRATEGIES = [
@@ -91,9 +104,10 @@ def screen_data():
             ("08", "缩量回调", "C-量价", "回踩MA20(±2%) + 缩量比<0.6", ms.strategy_08_volume_shrink),
             ("09", "格雷厄姆价值", "D-基本面", "PE<15, PB<1.5, 净利润>0", ms.strategy_09_graham),
             ("10", "PEG成长", "D-基本面", "PEG<1, PE<50, 利润正增长", ms.strategy_10_peg),
-            ("11", "高质量", "D-基本面", "ROE>15%, 毛利率>30%, 盈利", ms.strategy_11_quality),
-            ("12", "动量+质量", "E-多因子", "60日涨幅Top50 + ROE>10%", ms.strategy_12_momentum_quality),
+            ("11", "高质量", "D-基本面", "ROE>15%, 毛利率>30%, 盈利+现金流排雷", ms.strategy_11_quality),
+            ("12", "动量+质量", "E-多因子", "60日涨幅Top50 + ROE>10% + 量能确认", ms.strategy_12_momentum_quality),
             ("13", "低波动+高ROE", "E-多因子", "60日波动率最低Top50 + ROE>10%", ms.strategy_13_low_vol_quality),
+            ("P4", "均衡三因子", "F-个人", "质量+成长+动量+估值+风险扣分综合排名(个人策略Top10)", psb.personal_p4_balanced_three_factor),
         ]
 
         all_results = []
@@ -128,9 +142,77 @@ def screen_data():
         cache["status"] = "ready"
         print(f"\n  筛选完成! {len(indicators)} 只股票, {time.time()-t0:.1f}秒")
 
+        # 后台预算 P4 历史上榜统计 (不阻塞主流程)
+        threading.Thread(target=compute_p4_history, daemon=True).start()
+
     except Exception as e:
         cache["status"] = "error"
         cache["error"] = str(e)
+        import traceback
+        traceback.print_exc()
+
+
+# ── P4 历史上榜统计 (后台预算 + 缓存) ──
+
+P4_HISTORY_DAYS = 100      # 预算最近 N 个交易日
+P4_TOP_N = 10              # 每日取 P4 前 N (与回测持仓一致)
+
+
+def compute_p4_history():
+    """后台预算最近 P4_HISTORY_DAYS 个交易日的 P4 前10 上榜情况, 缓存供 /api/p4_streak 查询"""
+    import backtest as bt
+    if cache.get("p4_history_status") == "loading":
+        return
+    cache["p4_history_status"] = "loading"
+    try:
+        t0 = time.time()
+        conn = sqlite3.connect(ms.DB_PATH, timeout=30)
+        # 用众数最新交易日作为结束日, 往前推足够多交易日
+        end_date = conn.execute(
+            "SELECT date FROM kline_daily GROUP BY date ORDER BY COUNT(*) DESC, date DESC LIMIT 1"
+        ).fetchone()[0]
+        # 取回测期起点: 结束日往前约 P4_HISTORY_DAYS*1.6 个自然日足够覆盖交易日
+        all_dates = [r[0] for r in conn.execute(
+            "SELECT DISTINCT date FROM kline_daily WHERE date <= ? ORDER BY date DESC LIMIT ?",
+            (end_date, P4_HISTORY_DAYS)
+        ).fetchall()]
+        conn.close()
+        if not all_dates:
+            cache["p4_history_status"] = "error"
+            return
+        window_dates = sorted(all_dates)          # 升序
+        start_date = window_dates[0]
+        warmup_start = f"{int(start_date[:4]) - 1}-07-01"
+        print(f"  [P4统计] 预算 {start_date} ~ {end_date} ({len(window_dates)}个交易日)...")
+
+        dl = bt.DataLoader(ms.DB_PATH, start_date, end_date, warmup_start)
+        dl.load()
+        ie = bt.IndicatorEngine(dl)
+        ie.precompute_all()
+
+        picks = {}      # date -> set(codes)
+        score = {}      # date -> {code: score}
+        meta = {}       # code -> {name, industry}
+        for d in window_dates:
+            inds = ie.get_indicators(d)
+            rows = psb.personal_p4_balanced_three_factor(inds, dl.name_map, dl.ind_map, top_n=P4_TOP_N)
+            picks[d] = set(r["代码"] for r in rows)
+            score[d] = {r["代码"]: r.get("score") for r in rows}
+            for r in rows:
+                c = r["代码"]
+                if c not in meta:
+                    meta[c] = {"name": r.get("名称", ""), "industry": dl.ind_map.get(c, "")}
+
+        cache["p4_history"] = {
+            "dates": window_dates, "picks": picks, "score": score, "meta": meta,
+        }
+        cache["p4_history_status"] = "ready"
+        # 释放大对象
+        del dl, ie
+        print(f"  [P4统计] 完成, {len(window_dates)}日, 耗时 {time.time()-t0:.0f}s")
+    except Exception as e:
+        cache["p4_history_status"] = "error"
+        print(f"  [P4统计] 失败: {e}")
         import traceback
         traceback.print_exc()
 
@@ -173,12 +255,176 @@ def api_strategy(sid):
                 return -999999 if sort_dir == "desc" else 999999
             return v
         stocks = sorted(stocks, key=sort_key, reverse=(sort_dir == "desc"))
+    # 补充命中数和评分 (供表格显示和排序)
+    hit_map = cache.get("hit_map", {})
+    scores = cache.get("scores", {})
+    for s in stocks:
+        code = s.get("代码", "")
+        s["命中数"] = len(hit_map.get(code, []))
+        s["评分"] = scores.get(code, 0)
     return jsonify({"stocks": stocks, "count": len(stocks)})
+
+
+@app.route("/api/p4_streak")
+def api_p4_streak():
+    """P4 历史上榜统计: 指定窗口(天)内每只股票的上榜次数/连续在榜天数
+
+    参数: days = 5 / 10 / 30 / 100
+    """
+    status = cache.get("p4_history_status", "idle")
+    hist = cache.get("p4_history")
+    if status != "ready" or not hist:
+        return jsonify({"status": status, "stocks": [], "count": 0})
+
+    days = request.args.get("days", 10, type=int)
+    days = max(1, min(days, len(hist["dates"])))
+    window = hist["dates"][-days:]          # 最近 days 个交易日 (升序)
+    latest = window[-1]
+    picks = hist["picks"]
+    score = hist["score"]
+    meta = hist["meta"]
+    ind_now = cache.get("indicators", {})   # 当前最新指标 (现价/涨跌)
+
+    # 聚合
+    agg = {}
+    for d in window:
+        for code in picks.get(d, ()):  # set
+            agg.setdefault(code, []).append(d)
+
+    def tail_streak(dates_hit):
+        """截至最新日的连续在榜天数"""
+        hitset = set(dates_hit)
+        streak = 0
+        for d in reversed(window):
+            if d in hitset:
+                streak += 1
+            else:
+                break
+        return streak
+
+    stocks = []
+    for code, hits in agg.items():
+        m = meta.get(code, {})
+        ind = ind_now.get(code, {})
+        stocks.append({
+            "代码": code,
+            "名称": m.get("name", ""),
+            "行业": m.get("industry", ""),
+            "现价": ind.get("price"),
+            "涨跌%": ind.get("change_pct"),
+            "上榜次数": len(hits),
+            "连续在榜": tail_streak(hits),
+            "最新score": score.get(latest, {}).get(code),
+        })
+    # 默认按 上榜次数 desc, 其次 连续在榜 desc
+    stocks.sort(key=lambda x: (x["上榜次数"], x["连续在榜"]), reverse=True)
+    return jsonify({
+        "status": "ready", "stocks": stocks, "count": len(stocks),
+        "days": days, "window_start": window[0], "window_end": latest,
+    })
+
+
+def _compute_single_indicators(code):
+    """用最新K线重算单只股票的指标 (供详情弹窗显示最新数据)
+
+    返回与 cache["indicators"][code] 格式一致的 dict, 失败返回 None
+    """
+    try:
+        conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+        # 取最近90个交易日 (足够算MA60/MACD/布林/动量等)
+        rows = conn.execute(
+            "SELECT date, open, high, low, close, volume, amount "
+            "FROM kline_daily WHERE code=? AND close>0 "
+            "ORDER BY date DESC LIMIT 90",
+            (code,)
+        ).fetchall()
+        # 基本面
+        fc = code_to_fund(code)
+        fund = conn.execute(
+            "SELECT eps, bps, roe, gross_margin, net_profit, net_profit_yoy "
+            "FROM fundamentals WHERE code=? AND quarter=4 "
+            "ORDER BY year DESC LIMIT 1",
+            (fc,)
+        ).fetchone()
+        conn.close()
+
+        if len(rows) < 65:
+            return None
+        rows = list(reversed(rows))   # 升序
+        dates = [r[0] for r in rows]
+        opens = [r[1] or 0 for r in rows]
+        highs = [r[2] or 0 for r in rows]
+        lows = [r[3] or 0 for r in rows]
+        closes = [r[4] or 0 for r in rows]
+        vols = [r[5] or 0 for r in rows]
+        # 停牌检测
+        if vols[-1] == 0:
+            return None
+
+        ind = {}
+        price = closes[-1]
+        prev_close = closes[-2] if len(closes) >= 2 else price
+        opn = opens[-1]
+        ind["price"] = price
+        ind["prev_close"] = prev_close
+        ind["open"] = opn
+        ind["high"] = highs[-1]
+        ind["low"] = lows[-1]
+        ind["is_yang"] = price > opn
+        ind["change_pct"] = round((price / prev_close - 1) * 100, 2) if prev_close > 0 else 0
+
+        # 均线
+        ind["ma5"] = techlib.calc_ma(closes, 5)
+        ind["ma10"] = techlib.calc_ma(closes, 10)
+        ind["ma20"] = techlib.calc_ma(closes, 20)
+        ind["ma60"] = techlib.calc_ma(closes, 60)
+
+        # MACD
+        dif, dea, hist = techlib.calc_macd(closes)
+        if dif and len(dif) >= 2:
+            ind["dif"] = dif[-1]
+            ind["dea"] = dea[-1]
+            ind["macd_hist"] = hist[-1] if hist else None
+        else:
+            ind["dif"] = ind["dea"] = ind["macd_hist"] = None
+
+        # 布林带
+        ind["boll_upper"], ind["boll_mid"], ind["boll_lower"] = techlib.calc_bollinger(closes)
+
+        # RSI / BIAS
+        ind["rsi14"] = techlib.calc_rsi(closes, 14)
+        ind["bias20"] = techlib.calc_bias(closes, 20)
+
+        # 动量/波动
+        ind["momentum_60d"] = techlib.calc_momentum(closes, 60)
+        ind["volatility_60d"] = techlib.calc_volatility(closes, 60)
+
+        # 基本面
+        if fund:
+            eps, bps, roe, gm, ni, np_yoy = fund
+            ind["eps"] = eps
+            ind["bps"] = bps
+            ind["roe"] = roe
+            ind["gm"] = gm
+            ind["ni"] = ni
+            ind["np_yoy"] = np_yoy
+            ind["pe"] = round(price / eps, 2) if eps and eps > 0 and price > 0 else None
+            ind["pb"] = round(price / bps, 2) if bps and bps > 0 and price > 0 else None
+        return ind
+    except Exception as e:
+        print(f"  [单股指标] {code} 计算失败: {e}")
+        return None
 
 
 @app.route("/api/stock/<code>")
 def api_stock(code):
-    ind = cache.get("indicators", {}).get(code)
+    # 懒加载: 确保该股K线最新
+    _ensure_kline_fresh(code)
+    # 用最新K线重算指标 (不污染全局缓存)
+    ind = _compute_single_indicators(code)
+    if not ind:
+        # 回退到缓存
+        ind = cache.get("indicators", {}).get(code)
     if not ind:
         return jsonify({"error": "未找到"}), 404
     hits = cache.get("hit_map", {}).get(code, [])
@@ -200,6 +446,154 @@ def api_stock(code):
         if v is not None:
             info[k] = round(v, 4) if isinstance(v, float) else v
     return jsonify(info)
+
+
+@app.route("/api/favorites", methods=["POST"])
+def api_favorites():
+    """批量返回自选股数据 (前端传入 code 列表, 后端补全指标)
+
+    请求体: {"codes": ["sh.600000", "sz.000001", ...]}
+    返回: {"stocks": [{代码,名称,行业,现价,涨跌%,命中数,评分,PE,ROE%}, ...]}
+    """
+    body = request.get_json(silent=True) or {}
+    codes = body.get("codes", [])
+    if not codes:
+        return jsonify({"stocks": [], "count": 0})
+
+    hit_map = cache.get("hit_map", {})
+    scores = cache.get("scores", {})
+    stocks = []
+    for code in codes[:200]:   # 最多200只, 防滥用
+        ind = _compute_single_indicators(code)
+        if not ind:
+            ind = cache.get("indicators", {}).get(code, {})
+        price = ind.get("price")
+        prev = ind.get("prev_close", price)
+        stocks.append({
+            "代码": code,
+            "名称": cache.get("name_map", {}).get(code, ""),
+            "行业": cache.get("ind_map", {}).get(code, ""),
+            "现价": round(price, 2) if price else None,
+            "涨跌%": round((price / prev - 1) * 100, 2) if price and prev and prev > 0 else None,
+            "命中数": len(hit_map.get(code, [])),
+            "评分": scores.get(code, 0),
+            "PE": ind.get("pe"),
+            "ROE%": ind.get("roe"),
+            "PB": ind.get("pb"),
+        })
+    return jsonify({"stocks": stocks, "count": len(stocks)})
+
+
+# ── 单股懒加载: 看详情时按需补全该股最新K线 ──
+
+def _ensure_kline_fresh(code):
+    """确保某只股票K线是最新的; 若滞后则用 TickFlow 现拉增量写库
+
+    返回 True 表示已更新或已最新, False 表示更新失败(接口仍用库内已有数据)
+    """
+    try:
+        conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+        max_date = conn.execute("SELECT MAX(date) FROM kline_daily WHERE code=?", (code,)).fetchone()[0]
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        conn.close()
+
+        # 已是今天 或 无需更新
+        if max_date and max_date >= today:
+            return True
+        # 没有数据则取最近一年(count近似), 否则从 max_date 拉到今天
+        start_date = max_date if max_date else None
+
+        client = tf.TickFlowClient()   # 免费服务, 无需 API Key
+
+        tf_sym = tf.bs_to_tf(code)
+        count = tf.MAX_COUNT if not max_date else 500
+        ck = client.get_kline(tf_sym, start_date=start_date, end_date=today, count=count)
+        rows = tf.compact_to_rows(code, ck, adjust_flag="2") if ck else []
+
+        if rows:
+            conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+            conn.executemany("""
+                INSERT OR REPLACE INTO kline_daily
+                (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """, rows)
+            conn.commit()
+            conn.close()
+            print(f"  [懒加载] {code}: 补全 {len(rows)} 条 K线 (→{today})")
+        return True
+    except Exception as e:
+        print(f"  [懒加载] {code} 更新失败: {e}")
+        return False
+
+
+@app.route("/api/kline/<code>")
+def api_kline(code):
+    """返回单只股票近N日K线数据 (供前端 Lightweight Charts 渲染)
+
+    若该股K线滞后, 先用 baostock 拉增量补全, 再返回最新数据。
+    返回: {kline, volume, ma5, ma10, ma20, ma60, boll_upper, boll_mid, boll_lower}
+    """
+    days = request.args.get("days", 120, type=int)
+    # 懒加载: 确保该股数据最新
+    _ensure_kline_fresh(code)
+
+    conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+    cutoff = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+    # 多取 90 天用于 MA60/布林 预热
+    warmup_cutoff = (datetime.date.today() - datetime.timedelta(days=days + 90)).isoformat()
+    rows = conn.execute(
+        "SELECT date, open, high, low, close, volume, pct_change "
+        "FROM kline_daily WHERE code=? AND date>=? AND close>0 "
+        "ORDER BY date",
+        (code, warmup_cutoff)
+    ).fetchall()
+    conn.close()
+
+    if not rows:
+        return jsonify({"kline": [], "volume": [], "ma5": [], "ma10": [], "ma20": [], "ma60": [], "boll_upper": [], "boll_mid": [], "boll_lower": []})
+
+    # 全量收盘价用于算指标
+    all_dates = [r[0] for r in rows]
+    all_closes = [r[4] for r in rows]
+    ma5 = techlib.calc_ma_series(all_closes, 5)
+    ma10 = techlib.calc_ma_series(all_closes, 10)
+    ma20 = techlib.calc_ma_series(all_closes, 20)
+    ma60 = techlib.calc_ma_series(all_closes, 60)
+    bu, bm, bl = techlib.calc_bollinger_series(all_closes)
+
+    # 只返回 cutoff 之后的数据 (前 warmup 部分仅用于指标预热)
+    start_idx = 0
+    for i, d in enumerate(all_dates):
+        if d >= cutoff:
+            start_idx = i
+            break
+
+    kline = []
+    volume = []
+    ma5_data, ma10_data, ma20_data, ma60_data = [], [], [], []
+    boll_u_data, boll_m_data, boll_l_data = [], [], []
+    for i in range(start_idx, len(rows)):
+        d, o, h, l, c, v, pct = rows[i]
+        kline.append({"time": d, "open": o, "high": h, "low": l, "close": c})
+        volume.append({"time": d, "value": v, "up": (pct or 0) >= 0})
+        if ma5[i] is not None:
+            ma5_data.append({"time": d, "value": round(ma5[i], 3)})
+        if ma10[i] is not None:
+            ma10_data.append({"time": d, "value": round(ma10[i], 3)})
+        if ma20[i] is not None:
+            ma20_data.append({"time": d, "value": round(ma20[i], 3)})
+        if ma60[i] is not None:
+            ma60_data.append({"time": d, "value": round(ma60[i], 3)})
+        if bu[i] is not None:
+            boll_u_data.append({"time": d, "value": round(bu[i], 3)})
+            boll_m_data.append({"time": d, "value": round(bm[i], 3)})
+            boll_l_data.append({"time": d, "value": round(bl[i], 3)})
+
+    return jsonify({
+        "kline": kline, "volume": volume,
+        "ma5": ma5_data, "ma10": ma10_data, "ma20": ma20_data, "ma60": ma60_data,
+        "boll_upper": boll_u_data, "boll_mid": boll_m_data, "boll_lower": boll_l_data,
+    })
 
 
 @app.route("/api/cross")
@@ -307,8 +701,12 @@ def run_kline_update():
 
     try:
         conn = sqlite3.connect(ms.DB_PATH, timeout=30)
-        max_date = conn.execute("SELECT MAX(date) FROM kline_daily").fetchone()[0]
         today = datetime.date.today().strftime("%Y-%m-%d")
+        # 增量起点取「多数股票的最新日期」(众数), 而非全局 MAX —— 避免少数
+        # 股票已是今天导致其余几千只无法补齐 (它们停在更早的日期)。
+        max_date = conn.execute(
+            "SELECT date FROM kline_daily GROUP BY date ORDER BY COUNT(*) DESC, date DESC LIMIT 1"
+        ).fetchone()[0]
 
         if max_date == today:
             log(f"K线已是最新 ({max_date})，无需更新")
@@ -318,131 +716,105 @@ def run_kline_update():
             conn.close()
             return
 
-        log(f"本地最新: {max_date}，更新到: {today}")
-        us["stage"] = "connecting"
+        log(f"本地最新交易日: {max_date}，更新到: {today}")
+        us["stage"] = "fetching_list"
+        log("读取库内股票列表...")
 
-        # 登录 baostock
-        lg = bs.login()
-        if lg.error_code != '0':
-            log(f"baostock 登录失败: {lg.error_msg}")
+        # 直接用库内 stock_info 作为股票列表 (含名称/上市日), 不再依赖 baostock
+        # —— baostock 的 query_stock_basic() 偶发卡住, 且库内信息已完整。
+        all_codes = [
+            (r[0], r[1], r[2])
+            for r in conn.execute("SELECT code, name, ipo_date FROM stock_info").fetchall()
+        ]
+
+        us["total"] = len(all_codes)
+        log(f"共 {len(all_codes)} 只A股")
+
+        # 检测新股 (库内 kline_daily 没有的)
+        existing = {r[0] for r in conn.execute("SELECT DISTINCT code FROM kline_daily").fetchall()}
+        new_codes = [c for c, n, d in all_codes if c not in existing]
+        old_codes = [c for c, n, d in all_codes if c in existing]
+        if new_codes:
+            log(f"发现 {len(new_codes)} 只新股，将补全历史")
+
+        # 连接 TickFlow 免费服务
+        try:
+            client = tf.TickFlowClient()
+        except Exception as e:
+            log(f"TickFlow 初始化失败: {e}")
             us["running"] = False
             us["stage"] = "error"
             conn.close()
             return
 
-        # 获取股票列表
-        us["stage"] = "fetching_list"
-        log("获取股票列表...")
-        rs = bs.query_stock_basic()
-        all_codes = []
-        while rs.next():
-            row = rs.get_row_data()
-            code, name, ipo_date, out_date, stock_type, status = row
-            if status == "1" and stock_type == "1":
-                all_codes.append((code, name, ipo_date))
-
-        us["total"] = len(all_codes)
-        log(f"共 {len(all_codes)} 只A股")
-
-        # 检测新股
-        existing = {r[0] for r in conn.execute("SELECT DISTINCT code FROM kline_daily").fetchall()}
-        new_stocks = [(c, n, d) for c, n, d in all_codes if c not in existing]
-        if new_stocks:
-            log(f"发现 {len(new_stocks)} 只新股")
-
-        # 拉取增量数据
+        # 通过 TickFlow 免费服务批量拉取 (100只/批, 无需API Key)
         us["stage"] = "updating"
-        log(f"开始拉取增量K线 ({max_date} → {today})...")
+        log(f"开始批量拉取K线 (每批{tf.BATCH_SIZE}只, 免费服务)...")
         total_rows = 0
-        batch_rows = []
-        new_set = {n[0] for n in new_stocks}
+        total_stocks = [0]
         t0 = time.time()
 
-        for i, (code, name, ipo) in enumerate(all_codes, 1):
-            us["current"] = i
-            us["progress"] = int(i / len(all_codes) * 100)
+        def fetch_group(bs_codes, start_date, label):
+            nonlocal total_rows
+            if not bs_codes:
+                return
+            tf_map = {tf.bs_to_tf(c): c for c in bs_codes}
+            tf_symbols = list(tf_map.keys())
+            n = len(tf_symbols)
+            log(f"{label}: {n} 只")
 
-            sd = ipo if code in new_set else max_date
-            try:
-                rs = bs.query_history_k_data_plus(
-                    code, KLINE_FIELDS,
-                    start_date=sd, end_date=today,
-                    frequency="d", adjustflag="2",
-                )
-                rows = []
-                while rs.next():
-                    row = rs.get_row_data()
-                    try:
-                        rows.append((
-                            row[1], row[0],
-                            float(row[2]) if row[2] else 0,
-                            float(row[5]) if row[5] else 0,
-                            float(row[3]) if row[3] else 0,
-                            float(row[4]) if row[4] else 0,
-                            float(row[6]) if row[6] else 0,
-                            float(row[7]) if row[7] else 0,
-                            row[8],
-                            float(row[9]) if row[9] else 0,
-                            float(row[10]) if row[10] else 0,
-                        ))
-                    except (ValueError, IndexError):
-                        continue
-            except Exception:
-                continue
+            def on_progress(done, total, sym, ok):
+                us["current"] = done
+                us["progress"] = int(done / max(total, 1) * 100)
+                if done % 100 == 0 or done == total:
+                    elapsed = time.time() - t0
+                    speed = done / elapsed if elapsed > 0 else 0
+                    eta = (total - done) / speed / 60 if speed > 0 else 0
+                    log(f"拉取进度 [{done}/{total}] {speed:.0f}只/秒, "
+                        f"已写入 {total_rows:,} 条, 剩余约 {eta:.0f}分钟")
 
-            if rows:
-                batch_rows.extend(rows)
+            data = client.fetch_many(
+                tf_symbols, start_date=start_date, end_date=today,
+                count=tf.MAX_COUNT, on_progress=on_progress,
+            )
 
-            # 每500只批量提交
-            if i % 500 == 0 and batch_rows:
+            # 批量转换并落库
+            buf = []
+            for tf_sym, ck in data.items():
+                bs_code = tf_map.get(tf_sym)
+                if not bs_code or not ck:
+                    continue
+                rows = tf.compact_to_rows(bs_code, ck, adjust_flag="2")
+                if rows:
+                    buf.extend(rows)
+                    total_stocks[0] += 1
+                if len(buf) >= 5000:
+                    conn.executemany("""
+                        INSERT OR REPLACE INTO kline_daily
+                        (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    """, buf)
+                    conn.commit()
+                    total_rows += len(buf)
+                    us["rows_written"] = total_rows
+                    buf.clear()
+            if buf:
                 conn.executemany("""
                     INSERT OR REPLACE INTO kline_daily
                     (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                """, batch_rows)
+                """, buf)
                 conn.commit()
-                total_rows += len(batch_rows)
+                total_rows += len(buf)
                 us["rows_written"] = total_rows
-                batch_rows = []
 
-            # 每1000只记日志
-            if i % 1000 == 0:
-                elapsed = time.time() - t0
-                speed = i / elapsed if elapsed > 0 else 0
-                eta = (len(all_codes) - i) / speed / 60 if speed > 0 else 0
-                log(f"[{i}/{len(all_codes)}] {speed:.0f}只/秒, "
-                    f"已写入 {total_rows + len(batch_rows):,} 条, "
-                    f"剩余 {eta:.0f}分钟")
+        # 老股增量 + 新股全量
+        fetch_group(old_codes, max_date, "增量更新(老股)")
+        fetch_group(new_codes, None, "补全历史(新股)")
 
-            time.sleep(0.1)
-
-        # 最后一批
-        if batch_rows:
-            conn.executemany("""
-                INSERT OR REPLACE INTO kline_daily
-                (code,date,open,close,high,low,volume,amount,adjust,turnover,pct_change)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            """, batch_rows)
-            conn.commit()
-            total_rows += len(batch_rows)
-            us["rows_written"] = total_rows
-
-        # 更新 stock_info
-        us["stage"] = "finishing"
-        log("更新股票基础信息...")
-        for code, name, ipo in all_codes:
-            market = "sh" if code.startswith("sh.") else "sz"
-            conn.execute("""
-                INSERT OR REPLACE INTO stock_info (code, name, market, ipo_date, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, (code, name, market, ipo, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-        conn.commit()
         conn.close()
-
-        bs.logout()
-
         elapsed = time.time() - t0
-        log(f"K线更新完成! 耗时 {elapsed/60:.1f}分钟, 写入 {total_rows:,} 条")
+        log(f"K线更新完成! 耗时 {elapsed/60:.1f}分钟, 写入 {total_rows:,} 条, 涉及 {total_stocks[0]} 只")
         us["stage"] = "done"
         us["progress"] = 100
 
@@ -494,6 +866,156 @@ def api_update_status():
     })
 
 
+# ── 自动更新调度 ──
+
+@app.route("/api/scheduler/status")
+def api_scheduler_status():
+    """返回调度器状态: 是否启用、下次运行时间"""
+    info = {"enabled": AUTO_UPDATE_ENABLED, "next_run": None, "jobs": []}
+    if scheduler and scheduler.running:
+        try:
+            jobs = scheduler.get_jobs()
+            info["jobs"] = [{"id": j.id, "next_run": str(j.next_run_time)} for j in jobs]
+            if jobs:
+                info["next_run"] = str(jobs[0].next_run_time)
+        except Exception:
+            pass
+    info["running"] = bool(scheduler and scheduler.running)
+    return jsonify(info)
+
+
+@app.route("/api/scheduler/run_now", methods=["POST"])
+def api_scheduler_run_now():
+    """手动触发一次自动更新 (不等定时)"""
+    if update_state["running"]:
+        return jsonify({"error": "正在更新中"}), 400
+    update_state["running"] = True
+    update_state["stage"] = "starting"
+    update_state["progress"] = 0
+    update_state["current"] = 0
+    update_state["total"] = 0
+    update_state["rows_written"] = 0
+    update_state["log"] = []
+    threading.Thread(target=run_kline_update, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+def setup_scheduler():
+    """启动 APScheduler: 工作日 15:30 CST 自动更新K线"""
+    global scheduler
+    if not AUTO_UPDATE_ENABLED:
+        return
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from apscheduler.triggers.cron import CronTrigger
+        scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+        # 周一到周五 15:30 拉收盘数据
+        scheduler.add_job(
+            _scheduled_update,
+            CronTrigger(day_of_week="mon-fri", hour=15, minute=30),
+            id="auto_update",
+            replace_existing=True,
+        )
+        scheduler.start()
+        print("  自动更新调度器已启动 (工作日 15:30 CST)")
+    except Exception as e:
+        print(f"  调度器启动失败: {e}")
+
+
+def _scheduled_update():
+    """定时任务: 触发K线更新 + 重新扫描"""
+    print(f"\n[定时任务 {datetime.datetime.now()}] 自动更新K线...")
+    if update_state["running"]:
+        print("  已有更新在跑, 跳过")
+        return
+    update_state["running"] = True
+    update_state["stage"] = "starting"
+    update_state["progress"] = 0
+    update_state["log"] = []
+    run_kline_update()
+
+
+# ════════════════════════════════════════════════════
+#  回测 (vectorbt)
+# ════════════════════════════════════════════════════
+
+backtest_state = {
+    "running": False,
+    "phase": "",       # load/indicator/backtest/report/done
+    "progress": 0,
+    "message": "",
+    "result": None,    # 回测完成后的结果
+    "error": "",
+}
+
+
+def run_backtest_task(start, end, capital, max_pos):
+    """后台执行回测 (带进度跟踪)"""
+    import backtest as bt
+    bs = backtest_state
+    bs["running"] = True
+    bs["error"] = ""
+    bs["result"] = None
+
+    def progress_cb(phase, pct, msg):
+        bs["phase"] = phase
+        bs["progress"] = pct
+        bs["message"] = msg
+
+    try:
+        result = bt.run_backtest(start, end, capital, max_pos, progress_cb=progress_cb)
+        bs["result"] = result
+        bs["phase"] = "done"
+        bs["progress"] = 100
+        bs["message"] = "回测完成"
+    except Exception as e:
+        bs["phase"] = "error"
+        bs["error"] = str(e)
+        import traceback
+        traceback.print_exc()
+    finally:
+        bs["running"] = False
+
+
+@app.route("/api/backtest", methods=["POST"])
+def api_backtest():
+    """启动回测 (后台执行)"""
+    if backtest_state["running"]:
+        return jsonify({"error": "已有回测在运行"}), 400
+    body = request.get_json(silent=True) or {}
+    start = body.get("start", "2025-01-02")
+    end = body.get("end", "2026-06-01")
+    capital = body.get("capital", 1000000)
+    max_pos = body.get("max_pos", 10)
+    threading.Thread(
+        target=run_backtest_task,
+        args=(start, end, capital, max_pos),
+        daemon=True,
+    ).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/backtest_status")
+def api_backtest_status():
+    """查询回测进度"""
+    return jsonify({
+        "running": backtest_state["running"],
+        "phase": backtest_state["phase"],
+        "progress": backtest_state["progress"],
+        "message": backtest_state["message"],
+        "error": backtest_state["error"],
+        "has_result": backtest_state["result"] is not None,
+    })
+
+
+@app.route("/api/backtest_result")
+def api_backtest_result():
+    """获取回测结果"""
+    if not backtest_state["result"]:
+        return jsonify({"error": "暂无结果"}), 400
+    return jsonify(backtest_state["result"])
+
+
 # ── 启动 ──
 
 if __name__ == "__main__":
@@ -505,6 +1027,9 @@ if __name__ == "__main__":
     print()
     print("  打开浏览器访问: http://localhost:5000")
     print("=" * 60)
+
+    # 启动自动更新调度器
+    setup_scheduler()
 
     threading.Thread(target=screen_data, daemon=True).start()
     app.run(host="0.0.0.0", port=5000, debug=False)

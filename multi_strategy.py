@@ -76,16 +76,21 @@ def load_stock_info(conn):
 
 
 def load_fundamentals(conn):
-    """加载最新年报基本面, 返回 {fund_code(纯数字): {eps, bps, roe, ...}}"""
+    """加载最新已披露季报基本面, 返回 {fund_code(纯数字): {eps, bps, roe, ...}}
+
+    改进: 取每只股票最新一份季报 (按 pub_date), 而非死等年报。
+    信号可提前数月, 避开暴雷股。包含 ocfps/rev_yoy 供排雷。
+    """
     rows = conn.execute(
         "SELECT code, eps, bps, roe, gross_margin, net_profit, net_profit_yoy, "
-        "revenue_yoy, ocfps, year, quarter "
-        "FROM fundamentals WHERE quarter = 4 ORDER BY year DESC"
+        "revenue_yoy, ocfps, year, quarter, pub_date "
+        "FROM fundamentals WHERE pub_date IS NOT NULL AND pub_date != '' "
+        "ORDER BY pub_date DESC"
     ).fetchall()
     fund_map = {}
     for r in rows:
         code = r[0]
-        if code not in fund_map:
+        if code not in fund_map:   # 第一条即最新披露的季报
             fund_map[code] = {
                 "eps": r[1], "bps": r[2], "roe": r[3], "gm": r[4],
                 "ni": r[5], "np_yoy": r[6], "rev_yoy": r[7], "ocfps": r[8],
@@ -189,6 +194,8 @@ def compute_all_indicators(kline_data, fund_map, st_set, name_map):
         ind["gm"] = f.get("gm")
         ind["ni"] = f.get("ni")
         ind["np_yoy"] = f.get("np_yoy")
+        ind["ocfps"] = f.get("ocfps")      # 每股经营现金流 (排雷用)
+        ind["rev_yoy"] = f.get("rev_yoy")  # 营收同比 (排雷: 净利增速 vs 营收增速)
 
         # PE / PB
         eps = ind["eps"]
@@ -198,6 +205,111 @@ def compute_all_indicators(kline_data, fund_map, st_set, name_map):
 
         indicators[code] = ind
 
+    return indicators
+
+
+# ===================== 指标预计算落盘 =====================
+
+# indicators_daily 表存储最新交易日的全市场指标, 扫描时直接读取, 避免每次重算
+INDICATOR_COLUMNS = [
+    "code", "date", "price", "prev_close", "open", "high", "low", "is_yang",
+    "change_pct", "ma5", "ma10", "ma20", "ma60",
+    "dif", "dea", "dif_prev", "dea_prev", "macd_hist",
+    "boll_upper", "boll_mid", "boll_lower", "prev_boll_mid", "prev_boll_lower",
+    "rsi14", "bias20",
+    "vol_today", "vol_ma5", "high_20d", "vol_shrink",
+    "momentum_60d", "volatility_60d",
+    "eps", "bps", "roe", "gm", "ni", "np_yoy", "ocfps", "rev_yoy", "pe", "pb",
+]
+
+
+def save_indicators_to_db(conn, indicators, date_str):
+    """把 compute_all_indicators 的结果存入 indicators_daily 表 (覆盖该日期)"""
+    # 建表 (首次)
+    cols_def = ",".join([
+        "code TEXT", "date TEXT", "price REAL", "prev_close REAL", "open REAL",
+        "high REAL", "low REAL", "is_yang INTEGER", "change_pct REAL",
+        "ma5 REAL", "ma10 REAL", "ma20 REAL", "ma60 REAL",
+        "dif REAL", "dea REAL", "dif_prev REAL", "dea_prev REAL", "macd_hist REAL",
+        "boll_upper REAL", "boll_mid REAL", "boll_lower REAL",
+        "prev_boll_mid REAL", "prev_boll_lower REAL",
+        "rsi14 REAL", "bias20 REAL",
+        "vol_today REAL", "vol_ma5 REAL", "high_20d REAL", "vol_shrink REAL",
+        "momentum_60d REAL", "volatility_60d REAL",
+        "eps REAL", "bps REAL", "roe REAL", "gm REAL", "ni REAL", "np_yoy REAL",
+        "ocfps REAL", "rev_yoy REAL",
+        "pe REAL", "pb REAL",
+    ])
+    conn.execute(f"CREATE TABLE IF NOT EXISTS indicators_daily ({cols_def})")
+    # 旧表可能缺 ocfps/rev_yoy 列, 幂等补列 (已存在则忽略)
+    for col in ("ocfps", "rev_yoy"):
+        try:
+            conn.execute(f"ALTER TABLE indicators_daily ADD COLUMN {col} REAL")
+        except sqlite3.OperationalError:
+            pass
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ind_date ON indicators_daily(date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ind_code ON indicators_daily(code)")
+
+    # 删除该日期旧数据
+    conn.execute("DELETE FROM indicators_daily WHERE date=?", (date_str,))
+
+    # 批量插入
+    rows = []
+    for code, ind in indicators.items():
+        row = []
+        for col in INDICATOR_COLUMNS:
+            if col == "code":
+                v = code
+            elif col == "date":
+                v = date_str
+            else:
+                v = ind.get(col)
+                if col == "is_yang":
+                    v = 1 if v else 0
+            row.append(v)
+        rows.append(tuple(row))
+
+    placeholders = ",".join(["?"] * len(INDICATOR_COLUMNS))
+    conn.executemany(
+        f"INSERT INTO indicators_daily ({','.join(INDICATOR_COLUMNS)}) VALUES ({placeholders})",
+        rows
+    )
+    conn.commit()
+    print(f"  指标落盘: {len(rows)} 只股票 → indicators_daily (date={date_str})")
+
+
+def load_indicators_from_db(conn, date_str):
+    """从 indicators_daily 表读取某日指标, 返回 {code: {指标dict}} 或 None(无数据)"""
+    # 检查表是否存在
+    tbl = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='indicators_daily'"
+    ).fetchone()
+    if not tbl:
+        return None
+
+    try:
+        rows = conn.execute(
+            f"SELECT {','.join(INDICATOR_COLUMNS)} FROM indicators_daily WHERE date=?",
+            (date_str,)
+        ).fetchall()
+    except sqlite3.OperationalError as e:
+        # 旧版 indicators_daily 可能缺少新增列 (ocfps/rev_yoy), 返回 None 触发重算并补列
+        print(f"  indicators_daily 结构过旧, 将重算指标: {e}")
+        return None
+    if not rows:
+        return None
+
+    indicators = {}
+    for row in rows:
+        code = row[0]
+        ind = {}
+        for i, col in enumerate(INDICATOR_COLUMNS):
+            v = row[i]
+            if col == "is_yang":
+                v = bool(v)
+            ind[col] = v
+        indicators[code] = ind
+    print(f"  从 indicators_daily 读取 {len(indicators)} 只股票指标 (date={date_str})")
     return indicators
 
 
@@ -391,33 +503,86 @@ def strategy_10_peg(indicators, name_map, ind_map):
 
 
 def strategy_11_quality(indicators, name_map, ind_map):
-    """高质量: ROE>15%, 毛利率>30%, 盈利"""
+    """高质量: ROE>15%, 毛利率>30%, 盈利 + 财务排雷
+
+    排雷条件 (过滤财技粉饰/业绩变脸股):
+      - 经营现金流 ocfps > 0  (利润有真金白银支撑, 非纸面利润)
+      - 净利润增速 > 营收增速  (增长靠主业, 非变卖资产/并购并表)
+      - 业绩变脸剔除: 上一期正增长但本期转负 (趋势恶化)
+    """
     results = []
     for code, ind in indicators.items():
         roe = ind.get("roe")
         gm = ind.get("gm")
         ni = ind.get("ni")
-        if roe and roe > 15 and gm and gm > 30 and ni and ni > 0:
-            row = _base_row(code, ind, name_map, ind_map)
-            row["毛利率%"] = round(gm, 2)
-            results.append(row)
+        if not (roe and roe > 15 and gm and gm > 30 and ni and ni > 0):
+            continue
+        # ── 排雷: 现金流为正 ──
+        ocfps = ind.get("ocfps")
+        if ocfps is None or ocfps <= 0:
+            continue
+        # ── 排雷: 净利增速 > 营收增速 (增长靠主业) ──
+        np_yoy = ind.get("np_yoy")
+        rev_yoy = ind.get("rev_yoy")
+        if np_yoy is not None and rev_yoy is not None:
+            if rev_yoy > 5 and np_yoy < rev_yoy:
+                continue
+        # ── 排雷: 业绩变脸 (上一期正增长, 本期转负) ──
+        prev_np_yoy = ind.get("prev_np_yoy")
+        if (prev_np_yoy is not None and prev_np_yoy > 10
+                and np_yoy is not None and np_yoy < 0):
+            continue
+        row = _base_row(code, ind, name_map, ind_map)
+        row["毛利率%"] = round(gm, 2)
+        row["经营现金流"] = round(ocfps, 3) if ocfps else None
+        row["净利增速%"] = round(np_yoy, 2) if np_yoy is not None else None
+        row["营收增速%"] = round(rev_yoy, 2) if rev_yoy is not None else None
+        results.append(row)
     results.sort(key=lambda x: (x.get("ROE%") or 0), reverse=True)
     return results
 
 
 def strategy_12_momentum_quality(indicators, name_map, ind_map):
-    """动量+质量: 60日涨幅Top50 + ROE>10%"""
+    """动量+质量: 60日涨幅Top50 + ROE>10% + 量能确认 (避免裸追高)
+
+    改进 (降低回撤):
+      - 量能确认: 当日量 > 5日均量 (资金真实推动, 非缩量虚涨)
+      - 不接盘顶部: 价格偏离MA60 ≤ 40% (偏离过大的高位股降权/剔除)
+      - 复合排序: 动量分 × 量能健康度, 而非裸60日涨幅
+    """
     candidates = []
     for code, ind in indicators.items():
         mom = ind.get("momentum_60d")
         roe = ind.get("roe")
-        if mom is not None and roe and roe > 10:
-            candidates.append((code, ind, mom))
-    candidates.sort(key=lambda x: x[2], reverse=True)
+        if mom is None or not (roe and roe > 10):
+            continue
+        # ── 量能确认: 当日量 > 5日均量 ──
+        vol_today = ind.get("vol_today") or 0
+        vol_ma5 = ind.get("vol_ma5") or 0
+        if vol_ma5 <= 0 or vol_today <= 0:
+            continue
+        vol_ratio = vol_today / vol_ma5
+        if vol_ratio < 1.0:           # 缩量上涨, 动量不可靠
+            continue
+        # ── 不接盘顶部: 偏离MA60 过大则剔除 ──
+        ma60 = ind.get("ma60")
+        price = ind.get("price")
+        if ma60 and ma60 > 0 and price:
+            dev_ma60 = (price / ma60 - 1) * 100
+            if dev_ma60 > 40:          # 偏离MA60超40%, 高位追涨风险大
+                continue
+        else:
+            dev_ma60 = 0
+        # 复合分: 动量为主, 量能健康度小幅加成
+        score = mom + (vol_ratio - 1) * 5
+        candidates.append((code, ind, mom, score, vol_ratio, dev_ma60))
+    candidates.sort(key=lambda x: x[3], reverse=True)   # 按复合分排序
     results = []
-    for rank, (code, ind, mom) in enumerate(candidates[:TOP_N], 1):
+    for rank, (code, ind, mom, score, vol_ratio, dev_ma60) in enumerate(candidates[:TOP_N], 1):
         row = _base_row(code, ind, name_map, ind_map)
         row["60日涨幅%"] = round(mom, 2)
+        row["量比"] = round(vol_ratio, 2)
+        row["偏离MA60%"] = round(dev_ma60, 2)
         row["排名"] = rank
         results.append(row)
     return results
