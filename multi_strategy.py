@@ -21,9 +21,12 @@ from collections import defaultdict
 # 添加项目目录到 path, 以便 import techlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import techlib
+import strategy_factors as sf
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "a_stock.db")
-OUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "多策略选股报告.xlsx")
+REPORTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports")
+os.makedirs(REPORTS_DIR, exist_ok=True)
+OUT_PATH = os.path.join(REPORTS_DIR, "多策略选股报告.xlsx")
 TOP_N = 50  # 策略#12/#13 返回固定数量
 
 
@@ -94,7 +97,10 @@ def load_fundamentals(conn):
             fund_map[code] = {
                 "eps": r[1], "bps": r[2], "roe": r[3], "gm": r[4],
                 "ni": r[5], "np_yoy": r[6], "rev_yoy": r[7], "ocfps": r[8],
+                "prev_np_yoy": None,
             }
+        elif fund_map[code].get("prev_np_yoy") is None:
+            fund_map[code]["prev_np_yoy"] = r[6]
     return fund_map
 
 
@@ -194,6 +200,7 @@ def compute_all_indicators(kline_data, fund_map, st_set, name_map):
         ind["gm"] = f.get("gm")
         ind["ni"] = f.get("ni")
         ind["np_yoy"] = f.get("np_yoy")
+        ind["prev_np_yoy"] = f.get("prev_np_yoy")
         ind["ocfps"] = f.get("ocfps")      # 每股经营现金流 (排雷用)
         ind["rev_yoy"] = f.get("rev_yoy")  # 营收同比 (排雷: 净利增速 vs 营收增速)
 
@@ -219,7 +226,8 @@ INDICATOR_COLUMNS = [
     "rsi14", "bias20",
     "vol_today", "vol_ma5", "high_20d", "vol_shrink",
     "momentum_60d", "volatility_60d",
-    "eps", "bps", "roe", "gm", "ni", "np_yoy", "ocfps", "rev_yoy", "pe", "pb",
+    "eps", "bps", "roe", "gm", "ni", "np_yoy", "prev_np_yoy",
+    "ocfps", "rev_yoy", "pe", "pb",
 ]
 
 
@@ -237,12 +245,13 @@ def save_indicators_to_db(conn, indicators, date_str):
         "vol_today REAL", "vol_ma5 REAL", "high_20d REAL", "vol_shrink REAL",
         "momentum_60d REAL", "volatility_60d REAL",
         "eps REAL", "bps REAL", "roe REAL", "gm REAL", "ni REAL", "np_yoy REAL",
+        "prev_np_yoy REAL",
         "ocfps REAL", "rev_yoy REAL",
         "pe REAL", "pb REAL",
     ])
     conn.execute(f"CREATE TABLE IF NOT EXISTS indicators_daily ({cols_def})")
     # 旧表可能缺 ocfps/rev_yoy 列, 幂等补列 (已存在则忽略)
-    for col in ("ocfps", "rev_yoy"):
+    for col in ("ocfps", "rev_yoy", "prev_np_yoy"):
         try:
             conn.execute(f"ALTER TABLE indicators_daily ADD COLUMN {col} REAL")
         except sqlite3.OperationalError:
@@ -610,7 +619,7 @@ def strategy_13_low_vol_quality(indicators, name_map, ind_map):
 # ===================== 综合评分 =====================
 
 def compute_scores(all_results, indicators):
-    """计算综合评分: 每只股票被几个策略命中 + 基本面加分"""
+    """计算综合评分: 因子分为主, 策略共振小幅加分"""
     hit_map = defaultdict(list)  # code -> [策略编号列表]
     for sr in all_results:
         for row in sr["stocks"]:
@@ -619,33 +628,12 @@ def compute_scores(all_results, indicators):
     scores = {}
     for code, hits in hit_map.items():
         ind = indicators.get(code, {})
-        score = len(hits) * 5  # 每命中一个策略+5分 (最多65)
-        # 基本面加分
-        roe = ind.get("roe")
-        if roe:
-            if roe > 20:
-                score += 15
-            elif roe > 15:
-                score += 10
-            elif roe > 10:
-                score += 5
-        np_yoy = ind.get("np_yoy")
-        if np_yoy:
-            if np_yoy > 30:
-                score += 10
-            elif np_yoy > 10:
-                score += 5
-        pe = ind.get("pe")
-        if pe and pe > 0:
-            if pe < 15:
-                score += 10
-            elif pe < 25:
-                score += 5
-        gm = ind.get("gm")
-        if gm and gm > 30:
-            score += 5
-        # 满分100, 截断
-        scores[code] = min(score, 100)
+        factor_score = sf.composite_factor_score(ind)
+        unique_hits = len(set(hits))
+        resonance_bonus = min(unique_hits, 4) * 3
+        if "#P4" in hits:
+            resonance_bonus += 5
+        scores[code] = round(min(factor_score + resonance_bonus, 100), 2)
     return scores, hit_map
 
 

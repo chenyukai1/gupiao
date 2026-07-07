@@ -11,6 +11,8 @@ A股规则: T+1次日开盘执行 / 涨跌停过滤 / 佣金万2.5+印花税万5
 import os
 import sys
 import time
+import sqlite3
+import copy
 from datetime import datetime
 from collections import defaultdict
 
@@ -19,7 +21,13 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 import backtest
+import strategy_factors as sf
 from backtest import (
     DataLoader, IndicatorEngine, STRATEGIES,
     COMMISSION_RATE, STAMP_TAX, SLIPPAGE, INITIAL_CAPITAL, MAX_POSITIONS,
@@ -39,73 +47,17 @@ except Exception as e:
 # ==================== 工具 ====================
 
 def safe_num(x, default=0.0):
-    try:
-        if x is None:
-            return default
-        return float(x)
-    except Exception:
-        return default
+    return sf.safe_num(x, default)
 
 
 def risk_penalty(ind):
-    """财务风险软排雷: 返回扣分 (0~50)
-
-    不直接剔除, 避免过度压制收益; 只在显著风险时强扣分。
-    """
-    p = 0
-    ocfps = ind.get('ocfps')
-    eps = ind.get('eps')
-    np_yoy = ind.get('np_yoy')
-    rev_yoy = ind.get('rev_yoy')
-    prev_np_yoy = ind.get('prev_np_yoy')
-    roe = ind.get('roe')
-    bps = ind.get('bps')
-
-    # 现金流风险
-    if ocfps is None or ocfps <= 0:
-        p += 18
-    elif eps and eps > 0 and ocfps / eps < 0.3:
-        p += 8
-
-    # 营收/利润背离风险
-    if np_yoy is not None and rev_yoy is not None:
-        if rev_yoy > 10 and np_yoy < rev_yoy * 0.5:
-            p += 10
-        if np_yoy < -20:
-            p += 12
-
-    # 业绩变脸
-    if prev_np_yoy is not None and np_yoy is not None:
-        if prev_np_yoy > 20 and np_yoy < 0:
-            p += 20
-
-    # 高ROE但净资产很薄, 防财务杠杆/壳化
-    if roe and roe > 20 and (bps is None or bps < 1):
-        p += 8
-
-    return p
+    """财务风险软排雷: 返回扣分 (0~50)。"""
+    return sf.risk_penalty(ind)
 
 
 def vol_momentum_score(ind):
     """动量+量能健康分"""
-    mom = safe_num(ind.get('momentum_60d'))
-    vol_today = safe_num(ind.get('vol_today'))
-    vol_ma5 = safe_num(ind.get('vol_ma5'))
-    ma60 = safe_num(ind.get('ma60'))
-    price = safe_num(ind.get('price'))
-
-    score = mom
-    if vol_ma5 > 0 and vol_today > 0:
-        ratio = vol_today / vol_ma5
-        # 不硬过滤: 量能不足只小扣, 放量小加
-        score += max(-8, min(8, (ratio - 1) * 6))
-    if ma60 > 0 and price > 0:
-        dev = (price / ma60 - 1) * 100
-        if dev > 45:
-            score -= (dev - 45) * 0.8  # 高位追涨降权
-        elif dev < -10:
-            score -= 5                 # 趋势太弱降权
-    return score
+    return sf.volume_momentum_score(ind)
 
 
 # ==================== 个人候选策略 ====================
@@ -223,6 +175,7 @@ def personal_p4_balanced_three_factor(indicators, name_map, ind_map, top_n=0):
     过滤: 动量硬门槛(剔深跌) + 行业排除(银行/煤炭/地产/中药/白酒/红利代理)。
     top_n=0 表示不限制 (网页展示全部候选); 回测引擎会显式传 max_positions(=10)。
     """
+    return sf.p4_aggressive_rows(indicators, name_map, ind_map, top_n=top_n, max_per_industry=2)
     rows = []
     for code, ind in indicators.items():
         roe = safe_num(ind.get('roe'))
@@ -283,7 +236,7 @@ PERSONAL_STRATEGIES = [
     ('P1', '质量动量软排雷', personal_p1_quality_momentum_soft),
     ('P2', '低回撤动量反转', personal_p2_low_drawdown_reversal_momentum),
     ('P3', '成长质量动量', personal_p3_growth_quality_momentum),
-    ('P4', '均衡三因子', personal_p4_balanced_three_factor),
+    ('P4', '进攻成长动量', personal_p4_balanced_three_factor),
 ]
 
 
@@ -367,8 +320,36 @@ class PersonalBacktester:
             empty_weeks = 0
             for signal, execute in schedule:
                 indicators = self.ie.get_indicators(signal)
-                selected = func(indicators, self.dl.name_map, self.dl.ind_map, self.max_positions)
-                target = {r['代码'] for r in selected if r['代码'] in close_df.columns}
+                if sid == 'P4':
+                    selected = func(indicators, self.dl.name_map, self.dl.ind_map, 0)
+                    ranked_codes = [r[sf.COL_CODE] for r in selected if r[sf.COL_CODE] in close_df.columns]
+                    rank_map = {code: idx for idx, code in enumerate(ranked_codes)}
+                    target_list = []
+                    industry_counts = defaultdict(int)
+                    for code in ranked_codes:
+                        if code not in prev_hold or rank_map.get(code, 999) >= 30:
+                            continue
+                        industry = self.dl.ind_map.get(code, '')
+                        if industry_counts[industry] >= 2:
+                            continue
+                        target_list.append(code)
+                        industry_counts[industry] += 1
+                        if len(target_list) >= self.max_positions:
+                            break
+                    for code in ranked_codes[:self.max_positions]:
+                        if len(target_list) >= self.max_positions:
+                            break
+                        if code in target_list:
+                            continue
+                        industry = self.dl.ind_map.get(code, '')
+                        if industry_counts[industry] >= 2:
+                            continue
+                        target_list.append(code)
+                        industry_counts[industry] += 1
+                    target = set(target_list)
+                else:
+                    selected = func(indicators, self.dl.name_map, self.dl.ind_map, self.max_positions)
+                    target = {r['代码'] for r in selected if r['代码'] in close_df.columns}
                 if not target:
                     empty_weeks += 1
                 buy = target - prev_hold
@@ -430,15 +411,29 @@ class PersonalBacktester:
         }
 
 
-def run_period(start, end):
+def period_loader(base_dl, start, end):
+    dl = copy.copy(base_dl)
+    dl.backtest_start = start
+    dl.backtest_end = end
+    dl.trade_dates = [d for d in base_dl.trade_dates if start <= d <= end]
+    return dl
+
+
+def run_period(start, end, base_dl=None, ie=None):
     warmup = f"{int(start[:4])-1}-07-01"
     print("\n" + "=" * 80)
     print(f"个人策略候选回测: {start} ~ {end}")
     print("=" * 80)
-    dl = DataLoader(backtest.DB_PATH, start, end, warmup)
-    dl.load()
-    ie = IndicatorEngine(dl)
-    ie.precompute_all()
+    if base_dl is None or ie is None:
+        dl = DataLoader(backtest.DB_PATH, start, end, warmup)
+        dl.load()
+        ie = IndicatorEngine(dl)
+        ie.precompute_all()
+    else:
+        dl = period_loader(base_dl, start, end)
+        print(f"  复用共享数据: {len(dl.trade_dates)} 个交易日 "
+              f"({dl.trade_dates[0] if dl.trade_dates else '?'} ~ "
+              f"{dl.trade_dates[-1] if dl.trade_dates else '?'})")
     engine = PersonalBacktester(dl, ie, INITIAL_CAPITAL, MAX_POSITIONS)
     results = engine.run()
     print("\n汇总:")
@@ -450,10 +445,31 @@ def run_period(start, end):
     return results
 
 
+def latest_trade_date():
+    conn = sqlite3.connect(backtest.DB_PATH, timeout=30)
+    try:
+        return conn.execute("SELECT MAX(date) FROM kline_daily").fetchone()[0]
+    finally:
+        conn.close()
+
+
 if __name__ == '__main__':
     if vbt is None:
         raise SystemExit('vectorbt 不可用')
     t0 = time.time()
-    r1 = run_period('2025-01-02', '2026-06-30')
-    r2 = run_period('2026-01-02', '2026-06-30')
+    start1 = '2025-01-02'
+    start2 = '2026-01-02'
+    end = latest_trade_date()
+
+    warmup = f"{int(start1[:4])-1}-07-01"
+    print("\n" + "=" * 80)
+    print(f"共享数据加载与指标预计算: {start1} ~ {end}")
+    print("=" * 80)
+    dl = DataLoader(backtest.DB_PATH, start1, end, warmup)
+    dl.load()
+    ie = IndicatorEngine(dl)
+    ie.precompute_all()
+
+    r1 = run_period(start1, end, dl, ie)
+    r2 = run_period(start2, end, dl, ie)
     print(f"\n完成, 总耗时 {time.time()-t0:.1f}s")

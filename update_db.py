@@ -11,6 +11,7 @@ A股数据库日常更新工具 (update_db.py)
   python update_db.py              # 全部更新 (K线 + 基本面)
   python update_db.py --kline      # 仅更新K线
   python update_db.py --fund       # 仅更新基本面
+  python update_db.py --turnover   # 仅回填缺失的换手率 (baostock)
   python update_db.py --status     # 仅查看数据库状态
 """
 
@@ -87,6 +88,141 @@ def show_status(conn):
 
 
 # ═══════════════════════════════════════════════════
+#  指数K线 (大盘择时用)
+# ═══════════════════════════════════════════════════
+
+INDEX_CODES = [("sh.000300", "沪深300"), ("sh.000001", "上证指数"), ("sz.399006", "创业板指")]
+
+
+def update_index_kline(conn):
+    """拉取指数日K线到 index_daily 表 (独立于个股表, 避免混入选股池)"""
+    print_banner("指数K线更新 (baostock)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS index_daily (
+            code TEXT, date TEXT, open REAL, close REAL, high REAL, low REAL,
+            volume REAL, amount REAL, pct_change REAL,
+            PRIMARY KEY (code, date)
+        )
+    """)
+    conn.commit()
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        print(f"  baostock 登录失败: {lg.error_msg}")
+        return
+    today = datetime.date.today().isoformat()
+    try:
+        for code, name in INDEX_CODES:
+            row = conn.execute(
+                "SELECT MAX(date) FROM index_daily WHERE code=?", (code,)).fetchone()
+            start = row[0] if row and row[0] else "2015-01-01"
+            rs = bs.query_history_k_data_plus(
+                code, "date,open,close,high,low,volume,amount,pctChg",
+                start_date=start, end_date=today, frequency="d")
+            buf = []
+            while rs.error_code == "0" and rs.next():
+                d, o, c, h, l, v, a, pct = rs.get_row_data()
+                try:
+                    buf.append((code, d, float(o or 0), float(c or 0), float(h or 0),
+                                float(l or 0), float(v or 0), float(a or 0),
+                                float(pct) if pct not in ("", None) else 0.0))
+                except ValueError:
+                    continue
+            if buf:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO index_daily VALUES (?,?,?,?,?,?,?,?,?)", buf)
+                conn.commit()
+            rng = conn.execute(
+                "SELECT MIN(date), MAX(date), COUNT(*) FROM index_daily WHERE code=?",
+                (code,)).fetchone()
+            print(f"  {code} {name}: 新增 {len(buf)} 条, 库内 {rng[2]} 条 ({rng[0]} ~ {rng[1]})")
+    finally:
+        bs.logout()
+
+
+# ═══════════════════════════════════════════════════
+#  换手率回填 (baostock 精确值)
+# ═══════════════════════════════════════════════════
+
+def repair_turnover(conn):
+    """用 baostock 回填 turnover 缺失的行
+
+    背景: TickFlow 免费接口不含换手率, 早期版本写入的行 turnover=0。
+    检测近180天内「当日多数行 turnover<=0」的日期, 逐只股票拉取
+    baostock 的 turn 字段精确回填。
+    """
+    print_banner("换手率回填 (baostock)")
+
+    cutoff = (datetime.date.today() - datetime.timedelta(days=180)).isoformat()
+    dates = [r[0] for r in conn.execute(
+        "SELECT date FROM kline_daily WHERE date >= ? GROUP BY date "
+        "HAVING SUM(CASE WHEN turnover > 0 THEN 1 ELSE 0 END) * 2 < COUNT(*)",
+        (cutoff,)
+    ).fetchall()]
+    if not dates:
+        print("  近180天无换手率缺失, 无需回填")
+        return
+
+    start, end = min(dates), max(dates)
+    print(f"  缺失交易日: {len(dates)} 天 ({start} ~ {end})")
+
+    codes = [r[0] for r in conn.execute(
+        "SELECT DISTINCT code FROM kline_daily WHERE date BETWEEN ? AND ?",
+        (start, end)
+    ).fetchall()]
+    print(f"  涉及股票: {len(codes)} 只, 逐只拉取 baostock turn 字段...")
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        print(f"  baostock 登录失败: {lg.error_msg}")
+        return
+
+    t0 = time.time()
+    updated = 0
+    buf = []
+    try:
+        for i, code in enumerate(codes, 1):
+            try:
+                rs = bs.query_history_k_data_plus(
+                    code, "date,turn",
+                    start_date=start, end_date=end,
+                    frequency="d", adjustflag=ADJUST_FLAG,
+                )
+                while rs.error_code == "0" and rs.next():
+                    d, turn = rs.get_row_data()
+                    if turn not in ("", None):
+                        try:
+                            buf.append((float(turn), code, d))
+                        except ValueError:
+                            pass
+            except Exception as e:
+                print(f"    [warn] {code}: {e}")
+
+            if len(buf) >= 2000:
+                conn.executemany(
+                    "UPDATE kline_daily SET turnover=? WHERE code=? AND date=?", buf)
+                conn.commit()
+                updated += len(buf)
+                buf.clear()
+
+            if i % 200 == 0 or i == len(codes):
+                elapsed = time.time() - t0
+                speed = i / elapsed if elapsed > 0 else 0
+                eta = (len(codes) - i) / speed / 60 if speed > 0 else 0
+                print(f"    [{i}/{len(codes)}] {speed:.1f}只/秒, "
+                      f"已回填 {updated + len(buf):,} 行, 剩余约 {eta:.0f} 分钟")
+    finally:
+        if buf:
+            conn.executemany(
+                "UPDATE kline_daily SET turnover=? WHERE code=? AND date=?", buf)
+            conn.commit()
+            updated += len(buf)
+        bs.logout()
+
+    print(f"\n  换手率回填完成! 共 {updated:,} 行, 耗时 {(time.time()-t0)/60:.1f} 分钟")
+
+
+# ═══════════════════════════════════════════════════
 #  K线更新
 # ═══════════════════════════════════════════════════
 
@@ -138,6 +274,9 @@ def update_kline(conn):
     total_stocks = 0
     t_start = time.time()
 
+    # 换手率推算参考: TickFlow 不返回换手率, 用库内最近有值的行反推流通盘
+    fs_map = tf.load_float_shares(conn)
+
     def fetch_group(bs_codes, start_date, count, label):
         """并发拉取一组股票并写库 (单股接口 + 线程池, 受60/min限流)
 
@@ -172,7 +311,8 @@ def update_kline(conn):
             bs_code = tf_map.get(tf_sym)
             if not bs_code or not ck:
                 continue
-            rows = tf.compact_to_rows(bs_code, ck, adjust_flag=ADJUST_FLAG)
+            rows = tf.compact_to_rows(bs_code, ck, adjust_flag=ADJUST_FLAG,
+                                      float_shares=fs_map.get(bs_code))
             if rows:
                 buf.extend(rows)
                 total_stocks += 1
@@ -365,6 +505,8 @@ def main():
     parser = argparse.ArgumentParser(description="A股数据库日常更新工具")
     parser.add_argument("--kline", action="store_true", help="仅更新K线数据")
     parser.add_argument("--fund", action="store_true", help="仅更新基本面数据")
+    parser.add_argument("--turnover", action="store_true", help="仅回填缺失的换手率 (baostock)")
+    parser.add_argument("--index", action="store_true", help="仅更新指数K线 (大盘择时用)")
     parser.add_argument("--status", action="store_true", help="仅查看数据库状态")
     parser.add_argument("--clean", action="store_true", help="清理旧表")
     args = parser.parse_args()
@@ -381,6 +523,15 @@ def main():
             show_status(conn)
             return
 
+        if args.turnover:
+            repair_turnover(conn)
+            show_status(conn)
+            return
+
+        if args.index:
+            update_index_kline(conn)
+            return
+
         if args.clean:
             print_banner("清理旧表")
             cleanup_old_tables(conn)
@@ -391,6 +542,7 @@ def main():
 
         if do_kline:
             update_kline(conn)
+            update_index_kline(conn)
 
         if do_fund:
             update_fundamentals(conn)

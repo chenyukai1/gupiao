@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import techlib
 import multi_strategy as ms
 import personal_strategy_backtest as psb
+import strategy_p5 as p5
 import tickflow_fetch as tf
 
 app = Flask(__name__)
@@ -107,7 +108,8 @@ def screen_data():
             ("11", "高质量", "D-基本面", "ROE>15%, 毛利率>30%, 盈利+现金流排雷", ms.strategy_11_quality),
             ("12", "动量+质量", "E-多因子", "60日涨幅Top50 + ROE>10% + 量能确认", ms.strategy_12_momentum_quality),
             ("13", "低波动+高ROE", "E-多因子", "60日波动率最低Top50 + ROE>10%", ms.strategy_13_low_vol_quality),
-            ("P4", "均衡三因子", "F-个人", "质量+成长+动量+估值+风险扣分综合排名(个人策略Top10)", psb.personal_p4_balanced_three_factor),
+            ("P4", "进攻成长动量", "F-个人", "成长+动量+相对强度为主, 质量/估值/风险控制辅助(单行业Top10最多2只)", psb.personal_p4_balanced_three_factor),
+            ("P5", "组合动量(买卖点)", "F-个人", "P4因子选股 × 买点确认(站上MA20+不追板) × 卖点(止损-12%/浮盈15%后回撤15%/跌破MA20 8%/调出前30名)", p5.p5_scan),
         ]
 
         all_results = []
@@ -145,11 +147,32 @@ def screen_data():
         # 后台预算 P4 历史上榜统计 (不阻塞主流程)
         threading.Thread(target=compute_p4_history, daemon=True).start()
 
+        # 影子盘步进 (P5 全自动模拟账户, 不阻塞主流程)
+        threading.Thread(target=run_shadow_step, daemon=True).start()
+
     except Exception as e:
         cache["status"] = "error"
         cache["error"] = str(e)
         import traceback
         traceback.print_exc()
+
+
+def run_shadow_step():
+    """数据/策略更新后步进 P5 影子盘"""
+    try:
+        import shadow_portfolio as sp
+        conn = sqlite3.connect(ms.DB_PATH, timeout=30)
+        try:
+            r = sp.shadow_step(conn, cache.get("indicators", {}),
+                               cache.get("name_map", {}), cache.get("ind_map", {}),
+                               cache.get("max_date", ""))
+            if r.get("processed"):
+                print(f"  [影子盘] 处理 {r['processed']} 个交易日 (至 {r['last']}, "
+                      f"成交 {r.get('trades', 0)} 笔)")
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"  [影子盘] 步进失败: {e}")
 
 
 # ── P4 历史上榜统计 (后台预算 + 缓存) ──
@@ -340,12 +363,13 @@ def _compute_single_indicators(code):
         ).fetchall()
         # 基本面
         fc = code_to_fund(code)
-        fund = conn.execute(
-            "SELECT eps, bps, roe, gross_margin, net_profit, net_profit_yoy "
-            "FROM fundamentals WHERE code=? AND quarter=4 "
-            "ORDER BY year DESC LIMIT 1",
+        fund_rows = conn.execute(
+            "SELECT eps, bps, roe, gross_margin, net_profit, net_profit_yoy, "
+            "revenue_yoy, ocfps "
+            "FROM fundamentals WHERE code=? AND pub_date IS NOT NULL AND pub_date != '' "
+            "ORDER BY pub_date DESC LIMIT 2",
             (fc,)
-        ).fetchone()
+        ).fetchall()
         conn.close()
 
         if len(rows) < 65:
@@ -400,14 +424,18 @@ def _compute_single_indicators(code):
         ind["volatility_60d"] = techlib.calc_volatility(closes, 60)
 
         # 基本面
-        if fund:
-            eps, bps, roe, gm, ni, np_yoy = fund
+        if fund_rows:
+            fund = fund_rows[0]
+            eps, bps, roe, gm, ni, np_yoy, rev_yoy, ocfps = fund
             ind["eps"] = eps
             ind["bps"] = bps
             ind["roe"] = roe
             ind["gm"] = gm
             ind["ni"] = ni
             ind["np_yoy"] = np_yoy
+            ind["prev_np_yoy"] = fund_rows[1][5] if len(fund_rows) > 1 else None
+            ind["rev_yoy"] = rev_yoy
+            ind["ocfps"] = ocfps
             ind["pe"] = round(price / eps, 2) if eps and eps > 0 and price > 0 else None
             ind["pb"] = round(price / bps, 2) if bps and bps > 0 and price > 0 else None
         return ind
@@ -440,7 +468,8 @@ def api_stock(code):
     # 技术指标
     for k in ["price", "change_pct", "ma5", "ma10", "ma20", "ma60",
               "rsi14", "bias20", "momentum_60d", "volatility_60d",
-              "pe", "pb", "roe", "gm", "ni", "np_yoy", "eps", "bps",
+              "pe", "pb", "roe", "gm", "ni", "np_yoy", "prev_np_yoy",
+              "rev_yoy", "ocfps", "eps", "bps",
               "dif", "dea", "macd_hist", "boll_upper", "boll_mid", "boll_lower"]:
         v = ind.get(k)
         if v is not None:
@@ -482,6 +511,319 @@ def api_favorites():
             "PB": ind.get("pb"),
         })
     return jsonify({"stocks": stocks, "count": len(stocks)})
+
+
+# ═══════════════════════════════════════════════
+#  我的持仓 (P5 卖点监控 + 今日操作单)
+# ═══════════════════════════════════════════════
+
+def _ensure_positions_table(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS my_positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL,
+            entry_date TEXT NOT NULL,
+            entry_price REAL NOT NULL,
+            shares INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT (datetime('now', 'localtime'))
+        )
+    """)
+    conn.commit()
+
+
+def _normalize_code(raw):
+    """600000 → sh.600000; 000001 → sz.000001; 已带前缀原样返回"""
+    raw = (raw or "").strip().lower()
+    if "." in raw:
+        return raw
+    if raw.isdigit() and len(raw) == 6:
+        prefix = "sh" if raw[0] in ("5", "6", "9") else "sz"
+        return f"{prefix}.{raw}"
+    return raw
+
+
+def _position_view(conn, pid, code, entry_date, entry_price, shares):
+    """单条持仓 → 展示行 (现价/盈亏/卖点线/触发状态)"""
+    import strategy_p5 as _p5
+    ind = cache.get("indicators", {}).get(code, {})
+    price = ind.get("price")
+    if not price:
+        row = conn.execute(
+            "SELECT close FROM kline_daily WHERE code=? ORDER BY date DESC LIMIT 1",
+            (code,)).fetchone()
+        price = row[0] if row else None
+    peak = conn.execute(
+        "SELECT MAX(close) FROM kline_daily WHERE code=? AND date>=?",
+        (code, entry_date)).fetchone()[0] or price
+
+    reason = None
+    if price and entry_price:
+        reason = _p5.sell_signal(entry_price, peak, price, ind.get("ma20"))
+
+    # 名单状态: 是否还在 P5 前30候选里
+    p5_rows = cache.get("results", {}).get("#P5", [])
+    in_list = any(r.get("代码") == code for r in p5_rows)
+
+    levels = _p5.stop_levels(entry_price, peak, ind.get("ma20"))
+    pnl_pct = round((price / entry_price - 1) * 100, 2) if price and entry_price else None
+    if reason:
+        status = f"卖出: {reason}"
+    elif not in_list and p5_rows:
+        status = "关注: 已出P5名单"
+    else:
+        status = "持有"
+    return {
+        "id": pid, "代码": code,
+        "名称": cache.get("name_map", {}).get(code, ""),
+        "买入日": entry_date, "买入价": entry_price, "股数": shares,
+        "现价": round(price, 2) if price else None,
+        "涨跌%": ind.get("change_pct"),
+        "盈亏%": pnl_pct,
+        "盈亏额": round((price - entry_price) * shares, 0) if price and shares else None,
+        "持仓高点": round(peak, 2) if peak else None,
+        "止损价": levels["止损价"],
+        "跟踪线": levels["跟踪线"],
+        "状态": status,
+        "触发卖点": bool(reason),
+    }
+
+
+@app.route("/api/positions", methods=["GET", "POST"])
+def api_positions():
+    conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+    try:
+        _ensure_positions_table(conn)
+        if request.method == "POST":
+            body = request.get_json(silent=True) or {}
+            code = _normalize_code(body.get("code"))
+            if code not in cache.get("name_map", {}):
+                return jsonify({"error": f"未找到股票: {code}"}), 400
+            try:
+                entry_price = float(body.get("entry_price"))
+                shares = int(body.get("shares") or 0)
+            except (TypeError, ValueError):
+                return jsonify({"error": "买入价/股数格式错误"}), 400
+            if entry_price <= 0:
+                return jsonify({"error": "买入价必须大于0"}), 400
+            entry_date = (body.get("entry_date") or cache.get("max_date") or
+                          datetime.date.today().isoformat())
+            conn.execute(
+                "INSERT INTO my_positions (code, entry_date, entry_price, shares) VALUES (?,?,?,?)",
+                (code, entry_date, entry_price, shares))
+            conn.commit()
+        rows = conn.execute(
+            "SELECT id, code, entry_date, entry_price, shares FROM my_positions ORDER BY id"
+        ).fetchall()
+        positions = [_position_view(conn, *r) for r in rows]
+        return jsonify({"positions": positions, "count": len(positions)})
+    finally:
+        conn.close()
+
+
+@app.route("/api/positions/<int:pid>", methods=["DELETE"])
+def api_position_delete(pid):
+    conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+    try:
+        _ensure_positions_table(conn)
+        conn.execute("DELETE FROM my_positions WHERE id=?", (pid,))
+        conn.commit()
+        return jsonify({"ok": True})
+    finally:
+        conn.close()
+
+
+@app.route("/api/shadow")
+def api_shadow():
+    """影子盘概览 + 健康度"""
+    import shadow_portfolio as sp
+    conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+    try:
+        summary = sp.shadow_summary(conn)
+        # 补充名称
+        for p in summary.get("positions", []):
+            p["名称"] = cache.get("name_map", {}).get(p["代码"], "")
+        return jsonify(summary)
+    finally:
+        conn.close()
+
+
+@app.route("/api/shadow/reset", methods=["POST"])
+def api_shadow_reset():
+    import shadow_portfolio as sp
+    conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+    try:
+        sp.shadow_reset(conn)
+        return jsonify({"ok": True})
+    finally:
+        conn.close()
+
+
+# ── 影子盘历史回放初始化 ──
+
+shadow_replay_state = {"running": False, "progress": 0, "message": "", "error": "", "result": None}
+
+
+def run_shadow_replay(start_date):
+    import shadow_portfolio as sp
+    st = shadow_replay_state
+    st.update(running=True, progress=0, message="启动中", error="", result=None)
+
+    def cb(pct, msg):
+        st["progress"] = pct
+        st["message"] = msg
+
+    try:
+        st["result"] = sp.shadow_replay_init(ms.DB_PATH, start_date, progress_cb=cb)
+        st["message"] = "回放完成"
+    except Exception as e:
+        st["error"] = str(e)
+        import traceback
+        traceback.print_exc()
+    finally:
+        st["running"] = False
+
+
+@app.route("/api/shadow/replay", methods=["POST"])
+def api_shadow_replay():
+    """历史回放初始化影子盘: {start: 'YYYY-MM-DD'}  (会清空现有影子盘)"""
+    if shadow_replay_state["running"]:
+        return jsonify({"error": "回放正在进行中"}), 400
+    body = request.get_json(silent=True) or {}
+    start = (body.get("start") or "").strip()
+    import re
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", start):
+        return jsonify({"error": "日期格式应为 YYYY-MM-DD"}), 400
+    threading.Thread(target=run_shadow_replay, args=(start,), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/shadow/replay_status")
+def api_shadow_replay_status():
+    return jsonify(shadow_replay_state)
+
+
+@app.route("/api/news/<code>")
+def api_news(code):
+    """个股+行业新闻 + AI利好利空分析 (可选配置 ai_config.json 启用深度分析)"""
+    import news_ai
+    name = cache.get("name_map", {}).get(code, "")
+    industry = cache.get("ind_map", {}).get(code, "")
+    if not name:
+        return jsonify({"error": f"未找到股票 {code}"}), 404
+    try:
+        result = news_ai.analyze_stock_news(code, name, industry)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/p5_settings", methods=["GET", "POST"])
+def api_p5_settings():
+    """P5 用户设置: 板块排除 (exclude_chinext=创业板 / exclude_star=科创板)
+       + 影子盘账户 (shadow_capital=初始资金, 重置/回放后生效 / shadow_max_positions=最大持仓)
+
+    统一作用于 实盘选股 / 影子盘 / 回测 (p5_settings.json)。
+    POST 后用内存指标即时重算 P5 候选, 无需全量重扫。
+    """
+    import strategy_p5 as p5s
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        settings = p5s.load_settings()
+        for k in ("exclude_chinext", "exclude_star"):
+            if k in body:
+                settings[k] = bool(body[k])
+        # 影子盘账户设置: 传 0/空 表示恢复默认 (删键)
+        if "shadow_capital" in body:
+            try:
+                v = float(body["shadow_capital"] or 0)
+            except (TypeError, ValueError):
+                v = 0.0
+            if v > 0:
+                settings["shadow_capital"] = v
+            else:
+                settings.pop("shadow_capital", None)
+        if "shadow_max_positions" in body:
+            try:
+                v = int(body["shadow_max_positions"] or 0)
+            except (TypeError, ValueError):
+                v = 0
+            if 1 <= v <= 20:
+                settings["shadow_max_positions"] = v
+            else:
+                settings.pop("shadow_max_positions", None)
+        p5s.save_settings(settings)
+        try:
+            if any(k in body for k in ("exclude_chinext", "exclude_star")) \
+                    and cache.get("indicators"):
+                stocks = p5.p5_scan(cache["indicators"], cache["name_map"], cache["ind_map"])
+                cache.setdefault("results", {})["#P5"] = stocks
+                for s in cache.get("strategies", []):
+                    if s["id"] == "#P5":
+                        s["count"] = len(stocks)
+        except Exception as e:
+            print(f"  [P5设置] 重算失败: {e}")
+    out = dict(p5s.load_settings())
+    import shadow_portfolio as sp
+    out["shadow_capital"] = out.get("shadow_capital") or sp.configured_capital()
+    if not out.get("shadow_max_positions"):
+        out["shadow_max_positions"] = sp.recommended_max_positions(out["shadow_capital"])
+        out["shadow_max_positions_auto"] = True
+    else:
+        out["shadow_max_positions_auto"] = False
+    out["ok"] = True
+    return jsonify(out)
+
+
+@app.route("/api/action_plan")
+def api_action_plan():
+    """今日操作单: 持仓卖出提示 + P5 买入候选 (买点触发且未持有)"""
+    conn = sqlite3.connect(ms.DB_PATH, timeout=10)
+    try:
+        _ensure_positions_table(conn)
+        rows = conn.execute(
+            "SELECT id, code, entry_date, entry_price, shares FROM my_positions ORDER BY id"
+        ).fetchall()
+        positions = [_position_view(conn, *r) for r in rows]
+    finally:
+        conn.close()
+
+    held = {p["代码"] for p in positions}
+    sells = [p for p in positions if p["触发卖点"]]
+    watch = [p for p in positions if not p["触发卖点"] and p["状态"] != "持有"]
+
+    p5_rows = cache.get("results", {}).get("#P5", [])
+    buys = [
+        {"代码": r.get("代码"), "名称": r.get("名称"), "行业": r.get("行业"),
+         "现价": r.get("现价"), "涨跌%": r.get("涨跌%"), "score": r.get("score"),
+         "止损参考": r.get("止损参考")}
+        for r in p5_rows
+        if r.get("买点") == "✓" and r.get("代码") not in held
+    ][:10]
+
+    # 一手可负担性: 按影子盘设置 (初始资金/持仓上限) 估算单只预算, 标注买不起的候选
+    import shadow_portfolio as sp
+    slot_budget = sp.configured_capital() / max(1, sp.configured_max_positions())
+    for b in buys:
+        px = b.get("现价") or 0
+        b["一手需"] = round(px * 100) if px > 0 else None
+        b["超预算"] = bool(px > 0 and px * 100 > slot_budget)
+
+    # 大盘择时状态: 沪深300 vs MA60 (2019-2024 验证: 择时把2022年-53%救成-6%)
+    conn2 = sqlite3.connect(ms.DB_PATH, timeout=10)
+    try:
+        market_ok = sp._market_ok_today(conn2)
+        style = sp.style_status(conn2)
+    finally:
+        conn2.close()
+
+    return jsonify({
+        "max_date": cache.get("max_date", ""),
+        "positions": positions,
+        "sells": sells, "watch": watch, "buys": buys,
+        "slot_budget": round(slot_budget),
+        "market_ok": market_ok,
+        "style": style,
+    })
 
 
 # ── 单股懒加载: 看详情时按需补全该股最新K线 ──
@@ -636,7 +978,7 @@ def api_export():
                 "category": sr["category"], "desc": sr["desc"],
                 "stocks": stocks, "count": sr["count"]
             })
-        out_path = os.path.join(os.path.dirname(__file__), "多策略选股报告.xlsx")
+        out_path = ms.OUT_PATH
         ms.write_excel(all_results, cache["scores"], cache["hit_map"],
                        cache["indicators"], cache["name_map"], cache["ind_map"])
         return send_file(out_path, as_attachment=True,
@@ -754,6 +1096,9 @@ def run_kline_update():
         total_stocks = [0]
         t0 = time.time()
 
+        # 换手率推算参考: TickFlow 不返回换手率, 用库内最近有值的行反推流通盘
+        fs_map = tf.load_float_shares(conn)
+
         def fetch_group(bs_codes, start_date, label):
             nonlocal total_rows
             if not bs_codes:
@@ -784,7 +1129,8 @@ def run_kline_update():
                 bs_code = tf_map.get(tf_sym)
                 if not bs_code or not ck:
                     continue
-                rows = tf.compact_to_rows(bs_code, ck, adjust_flag="2")
+                rows = tf.compact_to_rows(bs_code, ck, adjust_flag="2",
+                                          float_shares=fs_map.get(bs_code))
                 if rows:
                     buf.extend(rows)
                     total_stocks[0] += 1
@@ -916,10 +1262,30 @@ def setup_scheduler():
             id="auto_update",
             replace_existing=True,
         )
+        # 每月第一个周六 09:00 自动参数再校准 (报告落 reports/, 不自动改参数)
+        scheduler.add_job(
+            _scheduled_recalibrate,
+            CronTrigger(day="1-7", day_of_week="sat", hour=9, minute=0),
+            id="monthly_recalibrate",
+            replace_existing=True,
+        )
         scheduler.start()
-        print("  自动更新调度器已启动 (工作日 15:30 CST)")
+        print("  自动更新调度器已启动 (工作日 15:30 CST + 每月首个周六 09:00 参数再校准)")
     except Exception as e:
         print(f"  调度器启动失败: {e}")
+
+
+def _scheduled_recalibrate():
+    """定时任务: 每月自动跑参数再校准, 报告写入 reports/ (仅提示, 不改参数)"""
+    import subprocess
+    print(f"\n[定时任务 {datetime.datetime.now()}] 参数再校准 (后台进程)...")
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                          "p5_backtest.py"), "--recalibrate"],
+            cwd=os.path.dirname(os.path.abspath(__file__)))
+    except Exception as e:
+        print(f"  再校准启动失败: {e}")
 
 
 def _scheduled_update():
@@ -949,8 +1315,8 @@ backtest_state = {
 }
 
 
-def run_backtest_task(start, end, capital, max_pos):
-    """后台执行回测 (带进度跟踪)"""
+def run_backtest_task(start, end, capital, max_pos, engine="classic"):
+    """后台执行回测 (带进度跟踪)  engine: classic=13策略vectorbt / p5=P5事件驱动(带交易流水)"""
     import backtest as bt
     bs = backtest_state
     bs["running"] = True
@@ -963,7 +1329,11 @@ def run_backtest_task(start, end, capital, max_pos):
         bs["message"] = msg
 
     try:
-        result = bt.run_backtest(start, end, capital, max_pos, progress_cb=progress_cb)
+        if engine == "p5":
+            import p5_backtest as p5bt
+            result = p5bt.run_web_backtest(start, end, capital, progress_cb=progress_cb)
+        else:
+            result = bt.run_backtest(start, end, capital, max_pos, progress_cb=progress_cb)
         bs["result"] = result
         bs["phase"] = "done"
         bs["progress"] = 100
@@ -984,12 +1354,13 @@ def api_backtest():
         return jsonify({"error": "已有回测在运行"}), 400
     body = request.get_json(silent=True) or {}
     start = body.get("start", "2025-01-02")
-    end = body.get("end", "2026-06-01")
+    end = body.get("end") or cache.get("max_date") or "2026-07-03"
     capital = body.get("capital", 1000000)
     max_pos = body.get("max_pos", 10)
+    engine = body.get("engine", "classic")
     threading.Thread(
         target=run_backtest_task,
-        args=(start, end, capital, max_pos),
+        args=(start, end, capital, max_pos, engine),
         daemon=True,
     ).start()
     return jsonify({"ok": True})

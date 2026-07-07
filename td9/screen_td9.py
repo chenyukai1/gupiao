@@ -12,7 +12,7 @@ import os
 import datetime
 from collections import defaultdict
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "a_stock.db")
+DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "a_stock.db")
 SIGNAL_LOOKBACK = 1   # 只看当天信号 (严格模式)
 MIN_DAYS = 13         # 至少需要13个交易日
 

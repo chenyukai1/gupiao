@@ -139,13 +139,36 @@ class TickFlowClient:
 #  紧凑列式数据 -> DB 行
 # ─────────────────────────────────────────────
 
-def compact_to_rows(bs_code, ck, adjust_flag="2"):
+def load_float_shares(conn, lookback_days=45):
+    """从库内最近有换手率的K线行反推每只股票的流通盘 (与 volume 同单位)
+
+    原理: 换手率% = volume / 流通盘 × 100  =>  流通盘 = volume / (换手率/100)
+    TickFlow 免费接口不返回换手率, 用该流通盘对增量数据现算:
+      turnover = volume / float_shares × 100
+
+    返回 {bs_code: float_shares}。取回看期内最新一条 turnover>0 的行,
+    对已用推算值写回的行同样成立 (推算自洽, 不产生漂移)。
+    """
+    cutoff = (datetime.date.today() - datetime.timedelta(days=lookback_days)).isoformat()
+    rows = conn.execute(
+        "SELECT code, volume, turnover FROM kline_daily "
+        "WHERE date >= ? AND turnover > 0 AND volume > 0 ORDER BY date",
+        (cutoff,)
+    ).fetchall()
+    shares = {}
+    for code, vol, turn in rows:   # 按日期升序, 后面的覆盖前面的 => 留下最新
+        shares[code] = vol / (turn / 100.0)
+    return shares
+
+
+def compact_to_rows(bs_code, ck, adjust_flag="2", float_shares=None):
     """
     CompactKlineData -> kline_daily 行
     列顺序: (code, date, open, close, high, low, volume, amount, adjust, turnover, pct_change)
 
     注: 批量接口不返回 turn(换手率) 与 prev_close,
-        turnover 填 0, pct_change 由相邻 close 推算 (首条为 0)。
+        turnover 用 float_shares (流通盘, 见 load_float_shares) 现算,
+        未提供 float_shares 时填 0; pct_change 由相邻 close 推算 (首条为 0)。
     """
     rows = []
     ts = ck.get("timestamp", []) or []
@@ -167,6 +190,7 @@ def compact_to_rows(bs_code, ck, adjust_flag="2"):
     for i in range(len(ts)):
         date = ms_to_date(ts[i])
         close = _f(c, i)
+        vol = _f(v, i)
         # 优先用接口返回的 prev_close; 若无则用前一条 close 推算
         if pc and i < len(pc) and pc[i] is not None:
             prev = _f(pc, i)
@@ -175,16 +199,17 @@ def compact_to_rows(bs_code, ck, adjust_flag="2"):
         else:
             prev = 0.0
         pct = (close - prev) / prev * 100 if prev else 0.0
+        turn = round(vol / float_shares * 100, 4) if (float_shares and vol > 0) else 0.0
         rows.append((
             bs_code, date,
             _f(o, i),      # open
             close,         # close
             _f(h, i),      # high
             _f(l, i),      # low
-            _f(v, i),      # volume
+            vol,           # volume
             _f(a, i),      # amount
             adjust_flag,   # adjust ("2"=前复权, 与历史数据保持一致)
-            0.0,           # turnover (批量接口未提供)
+            turn,          # turnover (由流通盘推算, 无流通盘参考时为 0)
             pct,           # pct_change
         ))
     return rows

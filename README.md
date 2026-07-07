@@ -1,228 +1,100 @@
-# A股量化数据项目
+# A股多策略量化选股系统
 
-全A股日K线 + 基本面数据的本地化存储与量化筛选工具，基于 SQLite 数据库和 Python 脚本。
+全A股日K线 + 基本面数据本地化（SQLite），15 个选股策略 + 买卖点风控，双回测引擎验证，Flask Web 界面操作。
 
-## 数据库
-
-**`a_stock.db`** (~1.9 GB, SQLite, WAL 模式)
-
-| 表名 | 行数 | 说明 |
-|------|------|------|
-| `kline_daily` | 1089.6万 | 日K线 (open/close/high/low/volume/amount/turnover/pct_change)，5207只，2015-01-05 ~ 2026-06-18 |
-| `stock_info` | 5,207 | 股票标识 (code/name)，code 格式: `sh.600000` / `sz.000001` |
-| `stock_industry` | 5,529 | 行业分类 (baostock 证监会行业) |
-| `fundamentals` | 34.4万 | 财务数据 (AKShare 业绩报表)，11764只 × 45个报告期，字段: eps/revenue/revenue_yoy/net_profit/net_profit_yoy/bps/roe/ocfps/gross_margin |
-| `profit_data` | 2,393 | baostock 利润表 (部分数据，已弃用) |
-| `balance_data` | 0 | baostock 资产负债表 (未使用) |
-| `growth_data` | 0 | baostock 成长能力 (未使用) |
-
-> **注意**: `kline_daily` / `stock_info` / `stock_industry` 的 code 带市场前缀 (`sh.600000`)，`fundamentals` 的 code 为纯数字 (`600000`)。
-
-## 脚本
-
-### 数据采集
-
-| 脚本 | 功能 | 数据源 |
-|------|------|--------|
-| `update_db.py` | **日常更新** (K线增量 + 基本面 + 新股 + 清理) ★ | baostock + AKShare |
-| `fetch_all_stocks.py` | 全量K线数据初始化 (5207只) | baostock |
-| `fill_missing.py` | 增量补全缺失K线 (自动检测缺口) | baostock |
-| `fetch_fundamentals_ak.py` | 批量财务数据采集 (48个报告期) | AKShare `stock_yjbb_em` |
-| `fetch_fundamentals.py` | ~~baostock 基本面采集~~ (速度太慢，已弃用) | baostock |
-
-### 神奇九转 (TD Sequential) 筛选
-
-| 脚本 | 功能 | 输出 |
-|------|------|------|
-| `screen_td9.py` | 单日九转扫描 + 基本面过滤 | 控制台 |
-| `td9_compare.py` | 双日对比，找反转候选 (信号消失的股票) | Excel |
-| `td9_dist.py` | 连续下跌计数分布统计 | 控制台 |
-| `td9_deep_filter.py` | **5层深度筛选** (量价→动量→均线→估值→形态) + 综合评分 | Excel |
-| `export_td9_excel.py` | 基础扫描结果导出 | Excel |
-| `check_645.py` | 个股K线调试工具 (临时) | 控制台 |
-
-### 5层筛选逻辑
-
-```
-443只反转候选 → L1 放量反弹(量比≥1.3) → 200只
-                → L2 超卖/背离(RSI<40 或 MACD底背离) → 143只
-                → L3 站上MA5 → 141只
-                → L4 估值成长(PE<50 且 增速>0) → 77只
-                → L5 确认信号(金叉/大阳/缺口) → 70只精选
-```
-
-**综合评分** (满分100): 量价25 + 动量25 + 均线15 + 基本面25 + 形态10
-
-### Web 可视化界面
-
-| 脚本 | 功能 | 技术栈 |
-|------|------|--------|
-| `app.py` | **交互式选股平台** (13策略 + 交叉分析 + 详情) ★ | Flask + TailwindCSS |
+## 快速开始
 
 ```bash
-python app.py
-# 浏览器打开: http://localhost:5000
+pip install -r requirements.txt   # 或双击 setup.bat
+python app.py                     # 打开 http://localhost:5000 (或双击 start.bat)
 ```
 
-功能:
-- **策略浏览** — 左侧按类别 (趋势/回归/量价/基本面/多因子) 分组展示 13 个策略
-- **单策略查看** — 点击策略查看选股结果，支持表头排序、代码/名称/行业筛选
-- **多策略交叉分析** — 一键查看 ≥2/≥3/≥4 策略同时命中的股票，含命中数、综合评分
-- **股票详情弹窗** — 点击任意行查看完整技术指标 (MA/RSI/MACD/布林带) + 基本面 (PE/ROE/毛利率) + 命中策略标签
-- **更新行情** — 点击按钮在线更新K线数据 (baostock 增量拉取 + 新股补录 + 实时进度条，更新完自动重扫策略)
-- **导出 Excel** — 一键下载完整 14 Sheet 多策略选股报告
-- **全局搜索** — 搜索任意股票，查看命中策略数和综合评分
-
-### 多策略选股系统 (13策略)
-
-| 脚本 | 功能 | 输出 |
-|------|------|------|
-| `techlib.py` | 公共技术指标库 (12个函数) | 被其他脚本 import |
-| `multi_strategy.py` | **13策略全市场扫描** ★ | Excel (14个Sheet) |
-
-**策略清单:**
-
-| # | 名称 | 类别 | 核心条件 |
-|---|------|------|----------|
-| 1 | 均线多头排列 | 趋势 | MA5>MA10>MA20>MA60, 价格>MA5 |
-| 2 | MACD金叉趋势 | 趋势 | DIF上穿DEA + 价格>MA60 |
-| 3 | 布林带突破中轨 | 趋势 | 前日close<前日中轨, 当日close>当日中轨 |
-| 4 | RSI超卖反弹 | 回归 | RSI(14)<30 + 收阳线 |
-| 5 | 布林下轨反弹 | 回归 | low<=下轨, close>下轨, 收阳 |
-| 6 | 乖离率超卖 | 回归 | BIAS(20)<-10% |
-| 7 | 放量突破 | 量价 | 量>5日均量×2 + 创20日新高 |
-| 8 | 缩量回调 | 量价 | 回踩MA20(±2%) + 缩量比<0.6 |
-| 9 | 格雷厄姆价值 | 基本面 | PE<15, PB<1.5, 净利润>0 |
-| 10 | PEG成长 | 基本面 | PEG<1, PE<50, 利润正增长 |
-| 11 | 高质量 | 基本面 | ROE>15%, 毛利率>30%, 盈利 |
-| 12 | 动量+质量 | 多因子 | 60日涨幅Top50 + ROE>10% |
-| 13 | 低波动+高ROE | 多因子 | 60日波动率最低Top50 + ROE>10% |
-
-## 输出报告
-
-| 文件 | 说明 |
-|------|------|
-| `神奇九转筛选结果.xlsx` | 基础扫描: 分布汇总 + 买入/卖出信号明细 + 精选推荐 |
-| `神奇九转_611vs612对比.xlsx` | 双日对比: 反转候选 + 6/11全量 + 6/12全量 |
-| `神奇九转_精选反转.xlsx` | 5层深度筛选: 精选/L4/L3/L2/L1/全部候选 + 筛选漏斗 |
-| `多策略选股报告.xlsx` | **13策略全市场扫描: 汇总 + 13个策略明细Sheet** ★ |
-
-## 技术栈
-
-- **Python 3.9** (Windows)
-- **SQLite** (WAL 模式, timeout=10s)
-- **AKShare** — 批量财务数据 (`stock_yjbb_em`)
-- **baostock** — K线数据 + 行业分类
-- **Flask** — Web 可视化界面
-- **openpyxl** — Excel 报告生成
-
-## 环境安装
-
-### 新电脑快速安装
-
-1. **安装 Python 3.9+** — [下载 Python](https://www.python.org/downloads/) (安装时勾选 **Add Python to PATH**)
-2. **双击运行** `setup.bat` — 自动安装所有依赖并验证
-
-或手动安装:
-
-```bash
-pip install -r requirements.txt
-```
-
-### 依赖清单
-
-| 包 | 版本 | 用途 |
-|----|------|------|
-| `baostock` | ≥0.8.8 | K线数据 (TCP协议, 免注册, 抗限流) |
-| `akshare` | ≥1.10.0 | 基本面数据 (东方财富业绩报表) |
-| `openpyxl` | ≥3.1.0 | Excel 报告生成 |
-| `tqdm` | ≥4.65.0 | 进度条 |
-| `flask` | ≥2.2.0 | Web 可视化界面 |
-
-> SQLite 随 Python 内置，无需额外安装。
-
-### 数据库迁移
-
-新电脑需要拷贝 `a_stock.db` (1.9GB)，或从头初始化:
-
-```bash
-python fetch_all_stocks.py          # K线数据 (~2小时)
-python fetch_fundamentals_ak.py     # 基本面 (~10分钟)
-```
-
-## 快速使用
-
-```bash
-# 启动 Web 可视化选股界面 (推荐)
-python app.py    # 浏览器打开 http://localhost:5000
-# 界面内可直接点击 "更新行情" 按钮拉取最新K线
-
-# 日常更新 (命令行: K线 + 基本面)
-python update_db.py
-
-# 仅更新K线
-python update_db.py --kline
-
-# 仅更新基本面
-python update_db.py --fund
-
-# 查看数据库状态
-python update_db.py --status
-
-# 神奇九转全市场扫描
-python td9_deep_filter.py
-
-# 多策略选股 (13策略, 生成Excel)
-python multi_strategy.py
-```
-
-## Skill
-
-已配置 Qoder Skill `td9-screening`，支持自然语言触发：
-
-> "帮我做神奇九转筛选" / "找超跌反弹股票"
-
-Skill 定义: `.qoder/skills/td9-screening/SKILL.md`
+新电脑需拷贝 `a_stock.db`（~1.9GB），或 `python fetch_all_stocks.py` 全量初始化（约2小时）。
 
 ## 目录结构
 
 ```
 d:\gupiao\
-├── a_stock.db                      # SQLite 数据库 (1.9GB)
+├── a_stock.db                    # SQLite 数据库 (K线2015至今 + 基本面 + 行业)
 │
-├── setup.bat                       # ★ 一键安装脚本 (新电脑)
-├── requirements.txt                # Python 依赖清单
+├── app.py                        # ★ Web 界面 (选股/持仓/回测/更新)
+├── templates/ static/            #   前端 (原生JS + TailwindCSS)
 │
-├── update_db.py                    # 日常更新 (K线+基本面+新股+清理)
-├── fetch_all_stocks.py             # K线全量采集 (首次使用)
-├── fill_missing.py                 # K线增量补全
-├── fetch_fundamentals_ak.py        # 基本面数据采集 (AKShare)
-├── fetch_fundamentals.py           # (已弃用, baostock 版)
+├── update_db.py                  # ★ 日常更新 (--kline/--fund/--turnover/--status)
+├── fetch_all_stocks.py           #   K线全量初始化 (首次)
+├── fetch_fundamentals_ak.py      #   基本面批量采集 (AKShare)
+├── tickflow_fetch.py             #   TickFlow K线接口封装 (含换手率推算)
 │
-├── app.py                          # ★ Web 可视化选股平台 (Flask)
-├── templates/
-│   └── index.html                  #   Web UI 主页
-├── static/
-│   ├── style.css                   #   样式
-│   └── app.js                      #   前端交互逻辑
+├── techlib.py                    # 技术指标库 (纯Python)
+├── multi_strategy.py             # ★ 13经典策略 + 指标预计算
+├── strategy_factors.py           # 因子打分公共模块 (实盘/回测共用)
+├── personal_strategy_backtest.py # P系列个人策略 (P4在用)
+├── strategy_p5.py                # ★ P5组合策略 (选股×买点×卖点)
+├── shadow_portfolio.py           # ★ P5影子盘 (自动模拟+健康度自检)
 │
-├── techlib.py                      # 公共技术指标库 (12个函数)
-├── multi_strategy.py               # ★ 13策略全市场扫描
+├── backtest.py                   # 回测引擎A: vectorbt 周频 (13策略对比)
+├── p5_backtest.py                # ★ 回测引擎B: 逐日事件驱动 (买卖点, --sweep调参)
 │
-├── screen_td9.py                   # 九转单日扫描
-├── td9_compare.py                  # 九转双日对比
-├── td9_dist.py                     # 九转计数分布
-├── td9_deep_filter.py              # 九转5层深度筛选 ★
-├── export_td9_excel.py             # 基础导出
-├── check_645.py                    # 个股调试
-│
-├── 神奇九转筛选结果.xlsx            # 基础报告
-├── 神奇九转_611vs612对比.xlsx       # 对比报告
-├── 神奇九转_精选反转.xlsx            # 精选报告 ★
-├── 多策略选股报告.xlsx               # 13策略报告 ★
-│
-└── .qoder/
-    └── skills/
-        └── td9-screening/
-            └── SKILL.md            # Skill 定义
+├── reports/                      # 生成的报告 (Excel/PNG, 不入库)
+├── td9/                          # 神奇九转独立工具链
+└── legacy/                       # 弃用脚本存档
 ```
+
+## 策略体系 (15个)
+
+| 类别 | 策略 |
+|------|------|
+| A-趋势 | #1均线多头 #2MACD金叉 #3布林突破 |
+| B-回归 | #4RSI超卖 #5布林下轨 #6乖离超卖 |
+| C-量价 | #7放量突破 #8缩量回调 |
+| D-基本面 | #9格雷厄姆 #10PEG成长 #11高质量 |
+| E-多因子 | #12动量质量 #13低波高ROE |
+| F-个人 | **P4** 进攻成长动量 (多因子打分) / **P5** 组合动量 (带买卖点) ★ |
+
+**P5 组合策略** = P4选股 × 买点确认 × 卖点风控 × 大盘择时：
+
+- 买点：站上MA20 + 当日涨幅<9%（不追板）→ 次日开盘买入
+- 卖点：止损-12% / 浮盈15%后高点回撤15%止盈 / 周调仓跌出前30名
+- 大盘择时：沪深300 < MA60 时暂停开新仓（2019-2024验证：把2022年-53%救成-6%，六年累计 -32% → +49%）
+- 近期回测（逐日引擎，含T+1/涨跌停/交易成本）：2026年至今 **+36.3%**（回撤-14.6%，夏普1.86），同期P4基准+19.3%、全市场等权+2.0%
+- ⚠️ 风格风险：2023年小微盘题材行情下亏 ~22%，动量策略会有失效期（健康度自检负责预警）
+
+## 自我迭代机制
+
+- **影子盘**（`shadow_portfolio.py`）— 系统每天自动按 P5 信号维护虚拟账户，积累前向样本外记录
+- **健康度自检** — 影子盘回撤/近20日表现超阈值自动预警"策略可能衰减"
+- **月度参数再校准** — 每月首个周六自动跑 `p5_backtest.py --recalibrate`（训练/验证分割），报告落 `reports/`，只提示不自动改参数
+
+## Web 界面功能
+
+- **策略浏览** — 15策略分类展示，P5 显示每只候选的买点状态/止损参考
+- **💼 我的持仓** — 录入买入价后自动监控卖点（止损/跟踪止盈/出名单），生成**今日操作单**（卖出提示+买入候选+大盘择时提示）；底部为 **P5 影子盘**（全自动模拟+健康度）
+- **多策略交叉** — ≥2/≥3/≥4 策略同时命中
+- **个股详情** — 交互式K线图 + 全部指标 + 命中策略
+- **在线回测 / 导出Excel / 一键更新行情**（TickFlow，全市场约1-3分钟，工作日15:30自动）
+
+## 回测
+
+```bash
+python p5_backtest.py             # P5 双周期回测 (含大盘择时变体), 报告在 reports/
+python p5_backtest.py --sweep     # 卖点参数扫描
+python p5_backtest.py --recalibrate  # 参数再校准 (训练/验证分割, 出报告)
+python backtest.py --start 2025-01-02 --end 2026-06-01   # 13策略周频对比
+python update_db.py --index       # 更新指数K线 (择时用)
+```
+
+规则：T+1次日开盘执行、开盘涨停不买/跌停不卖(顺延)、佣金万2.5+印花税万5+滑点千1、基本面按披露日对齐防前视。
+
+## 数据说明
+
+| 表 | 内容 |
+|----|------|
+| `kline_daily` | 日K线 2015至今，前复权，含换手率（TickFlow行由流通盘推算） |
+| `fundamentals` | 季报 eps/ROE/增速/现金流，带披露日 |
+| `stock_info` / `stock_industry` | 名称、证监会行业 |
+| `index_daily` | 指数K线（沪深300/上证/创业板指，大盘择时用） |
+| `my_positions` | 我的持仓（Web录入） |
+| `shadow_*` | 影子盘状态/持仓/交易/净值 |
+| `indicators_daily` | 最新交易日指标缓存 |
+
+> code 格式：K线表带前缀 `sh.600000`，fundamentals 为纯数字 `600000`。

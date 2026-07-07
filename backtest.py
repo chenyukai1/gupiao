@@ -65,6 +65,7 @@ STRATEGIES = [
 
 # A股交易成本
 COMMISSION_RATE = 0.00025   # 佣金 万2.5
+MIN_COMMISSION = 5.0        # 单笔最低佣金 5元 (逐日引擎/影子盘生效; 本文件 vectorbt 引擎按费率近似, 大资金下最低佣金不触发)
 STAMP_TAX = 0.0005          # 印花税 万5 (卖出)
 SLIPPAGE = 0.001            # 滑点 千1
 INITIAL_CAPITAL = 1_000_000
@@ -111,6 +112,7 @@ class DataLoader:
         self.ind_map = {}
         self.st_set = set()
         self.fundamentals = {}
+        self.fund_pub_dates = {}
 
     def load(self):
         conn = sqlite3.connect(self.db_path, timeout=60)
@@ -176,6 +178,7 @@ class DataLoader:
         # 每只股票按 pub_date 排序, 便于二分查找
         for code in self.fundamentals:
             self.fundamentals[code].sort(key=lambda x: x[0])
+            self.fund_pub_dates[code] = [p[0] for p in self.fundamentals[code]]
         print(f"    基本面: {len(self.fundamentals)} 只股票 (全季报)")
         conn.close()
 
@@ -196,7 +199,9 @@ class DataLoader:
             return {}
         # 二分查找: 最大的 pub_date <= date_str
         import bisect
-        pub_dates = [p[0] for p in pubs]
+        pub_dates = self.fund_pub_dates.get(fund_code)
+        if not pub_dates:
+            return {}
         idx = bisect.bisect_right(pub_dates, date_str) - 1
         if idx < 0:
             return {}
@@ -211,7 +216,9 @@ class DataLoader:
         if not pubs:
             return []
         import bisect
-        pub_dates = [p[0] for p in pubs]
+        pub_dates = self.fund_pub_dates.get(fund_code)
+        if not pub_dates:
+            return []
         idx = bisect.bisect_right(pub_dates, date_str) - 1
         if idx < 0:
             return []
@@ -1043,7 +1050,8 @@ def main():
 
     # Phase 4: 报告
     print("\n[Phase 4] 生成报告")
-    base_dir = os.path.dirname(os.path.abspath(__file__))
+    base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports")
+    os.makedirs(base_dir, exist_ok=True)
     tag = f"{backtest_start[:7]}~{backtest_end[:7]}".replace('-', '')
     excel_path = os.path.join(base_dir, f"回测报告_{tag}.xlsx")
     png_path = os.path.join(base_dir, f"回测净值曲线_{tag}.png")
