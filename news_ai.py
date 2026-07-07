@@ -7,7 +7,7 @@
 
 AI 分析 (可选): OpenAI 兼容接口 (DeepSeek / Kimi / 通义 / GLM 等均可)
   - 配置文件 ai_config.json (不入库):
-      {"api_key": "sk-...", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"}
+      {"api_key": "YOUR_API_KEY_HERE", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"}
   - 未配置时自动退回关键词规则打分 (利好/利空词表), 功能可用但无深度推理
 
 输出: 新闻列表(带利好/利空标签) + 综合情绪 + 操作提示 (预警卖出/关注买入/观望)

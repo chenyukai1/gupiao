@@ -45,3 +45,12 @@ tickflow_key.txt
 
 # ===== AI 配置 (含API Key, 不入库) =====
 ai_config.json
+
+# ===== 通用密钥 / 环境变量 =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
