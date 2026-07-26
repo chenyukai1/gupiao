@@ -24,6 +24,11 @@ venv/
 env/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
 
 # ===== IDE / 编辑器 =====
 .vscode/
@@ -54,3 +59,15 @@ ai_config.json
 *.key
 *.p12
 *.pfx
+
+# ===== Web 登录 =====
+auth_config.json
+.web_secret_key
+
+
+# ===== 部署临时产物 =====
+*.db.gz
+a_stock.db.gz
+deploy-code.tgz
+*.tgz
+data/web_secret_key

@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ashare-quant"
+version = "0.1.0"
+description = "本地 A 股多策略研究、回测与影子盘系统"
+readme = "README.md"
+requires-python = ">=3.9"
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+dev = [
+    "coverage>=7.6",
+    "ruff>=0.12",
+]
+
+[project.scripts]
+ashare-quant = "ashare_quant.__main__:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.package-data]
+"ashare_quant.web" = [
+    "templates/*.html",
+    "static/*.css",
+    "static/*.js",
+]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+exclude = ["reports"]
+
+[tool.ruff.lint]
+# 先把语法、无效定义和未定义名称设为硬门禁；历史风格债务分批清理。
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.coverage.run]
+branch = true
+source = ["ashare_quant"]
+omit = ["*/research/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

@@ -1,0 +1,21 @@
+[Unit]
+Description=A-share Quant Web (ashare-quant)
+After=network.target
+
+[Service]
+Type=simple
+User=ashare
+Group=ashare
+WorkingDirectory=/opt/ashare-quant
+EnvironmentFile=-/etc/ashare-quant.env
+Environment=PYTHONUTF8=1
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/ashare-quant/.venv/bin/python -m ashare_quant web
+Restart=on-failure
+RestartSec=5
+# 回测/扫描可能吃内存, 按机器调整
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

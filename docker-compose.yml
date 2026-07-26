@@ -1,0 +1,34 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ashare-quant:latest
+    container_name: ashare-quant
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      TZ: Asia/Shanghai
+      ASHARE_QUANT_ROOT: /app
+      ASHARE_QUANT_DB: /app/a_stock.db
+      ASHARE_QUANT_REPORTS: /app/reports
+      ASHARE_QUANT_P5_SETTINGS: /app/p5_settings.json
+      ASHARE_QUANT_AUTH_CONFIG: /app/auth_config.json
+      ASHARE_QUANT_AI_CONFIG: /app/ai_config.json
+      ASHARE_QUANT_HOST: 0.0.0.0
+      ASHARE_QUANT_PORT: "5000"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    volumes:
+      - ./a_stock.db:/app/a_stock.db
+      - ./p5_settings.json:/app/p5_settings.json:ro
+      - ./auth_config.json:/app/auth_config.json:ro
+      - ./reports:/app/reports
+      - ./data/web_secret_key:/app/.web_secret_key
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/login"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s

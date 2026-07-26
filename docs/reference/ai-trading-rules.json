@@ -1,0 +1,190 @@
+{
+  "module_id": "TRADING_RULES_MODULE",
+  "version": "1.0.0",
+  "market_default": "CN_A_SHARE",
+  "priority": [
+    "capital_survival",
+    "a_share_microstructure",
+    "statistical_validity",
+    "selection_timing_alpha",
+    "narrative"
+  ],
+  "modules": ["M1_selection", "M2_timing", "M3_sizing", "M4_exit"],
+  "a_share_constraints": {
+    "long_only_default": true,
+    "t_plus_1": true,
+    "price_limit": true,
+    "auction_sessions": true,
+    "halt_possible": true,
+    "policy_news_sensitive": true,
+    "lot_size": 100,
+    "rules": {
+      "A1_t1": "Do not sell shares bought on the same session; stop may be overnight.",
+      "A2_limit_down": "Stop may not fill; require gap/liquidity contingency.",
+      "A3_limit_up": "Entry may not fill; do not assume signal price fill.",
+      "A4_long_only": "Cash/underweight is valid in downtrends.",
+      "A5_theme_cap": "Max 1 core position per theme by default.",
+      "A6_liquidity": "Reject extreme illiquid names when cost ratio high.",
+      "A7_event_days": "Cut exposure or skip entries on major policy/macro events unless event-driven."
+    }
+  },
+  "risk_defaults": {
+    "risk_per_trade_R": 0.01,
+    "max_R": 0.02,
+    "daily_loss_stop": 0.03,
+    "max_gross_exposure": 0.8,
+    "max_positions": 5,
+    "max_per_theme": 1,
+    "min_cash_buffer": 0.1,
+    "kelly_mode": "fractional",
+    "kelly_fraction": 0.25,
+    "prefer_fixed_fractional_risk": true,
+    "consecutive_loss_cut_N": 4,
+    "consecutive_loss_R_multiplier": 0.5
+  },
+  "sizing": {
+    "formula": "shares = floor((equity * R) / (entry_price - stop_price) / lot_size) * lot_size",
+    "reject_if_entry_le_stop_for_long": true,
+    "reject_if_shares_lt_lot": true,
+    "on_wide_stop": "reduce_shares_to_keep_R"
+  },
+  "cost_model_cn_a_default": {
+    "commission_rate": 0.00025,
+    "commission_min_cny": 5,
+    "stamp_tax_sell": 0.0005,
+    "transfer_fee": 0.00001,
+    "slippage_bps": 10,
+    "notes": "Replace rates with user broker and latest stamp tax regulation."
+  },
+  "cost_gates": {
+    "small_account_equity_threshold_cny": 50000,
+    "penalize_high_turnover_if_small_account": true,
+    "reject_if_expected_edge_lt_2x_round_trip_cost": true
+  },
+  "validation": {
+    "required_flags": [
+      "costs_included",
+      "look_ahead_reviewed",
+      "walk_forward",
+      "param_stress_10pct",
+      "regime_split_bull_bear"
+    ],
+    "biases": [
+      {
+        "id": "B1",
+        "name": "look_ahead",
+        "mitigation": "point_in_time; shift_signal_1_bar; event_driven"
+      },
+      {
+        "id": "B2",
+        "name": "optimization_curve_fit",
+        "mitigation": "min_params; param_stress_10pct"
+      },
+      {
+        "id": "B3",
+        "name": "survivorship",
+        "mitigation": "point_in_time_universe; label_bias"
+      },
+      {
+        "id": "B4",
+        "name": "data_dredging",
+        "mitigation": "holdout; multiple_testing_caution"
+      },
+      {
+        "id": "B5",
+        "name": "cost_ignorance",
+        "mitigation": "force_cost_model"
+      },
+      {
+        "id": "B6",
+        "name": "psychological_dd",
+        "mitigation": "require_maxdd_acceptance"
+      }
+    ],
+    "overfit_high_if": [
+      "train_metric_much_greater_than_test",
+      "too_many_params_for_sample",
+      "fails_param_stress_10pct",
+      "profits_only_in_one_bull_regime"
+    ]
+  },
+  "regime_overlay": {
+    "BULL_TREND": { "max_gross_exposure": 0.8 },
+    "RANGE": { "max_gross_exposure": 0.5 },
+    "BEAR_TREND": { "max_gross_exposure": 0.3 },
+    "HIGH_VOL_EVENT": { "max_gross_exposure": 0.2 },
+    "UNKNOWN": { "max_gross_exposure": 0.5 }
+  },
+  "exit_policy": {
+    "require_hard_stop": true,
+    "prefer_structure_stop": true,
+    "clamp_size_to_R": true,
+    "allow_time_stop": true,
+    "allow_trailing_stop": true,
+    "fear_of_missing_profit_not_valid_to_skip_stop": true
+  },
+  "decision_order": [
+    "feasibility_A1_A7",
+    "stop_and_size_ok",
+    "theme_cap",
+    "gross_exposure",
+    "cost_vs_edge",
+    "regime_filter",
+    "emit_TRADE_WATCH_REJECT"
+  ],
+  "reason_codes": {
+    "accept": [
+      "liquidity_ok",
+      "theme_diversified",
+      "structure_stop_defined",
+      "R_ok",
+      "cost_ok",
+      "regime_aligned",
+      "validation_strong"
+    ],
+    "reject": [
+      "REJECT_STOP",
+      "REJECT_COST",
+      "REJECT_LOT",
+      "REJECT_EXPOSURE",
+      "REJECT_THEME_CAP",
+      "REJECT_T1",
+      "REJECT_LIMIT_FILL_RISK",
+      "REJECT_NEG_EDGE",
+      "REJECT_OVERFIT",
+      "REJECT_LOOKAHEAD",
+      "REJECT_BEAR_SPAM_LONG",
+      "REJECT_ILLIQUID",
+      "REJECT_NO_EXIT_PLAN"
+    ]
+  },
+  "ignore_from_chat_groups": [
+    "pnl_screenshots",
+    "unverified_formulas",
+    "marketing_god_strategies",
+    "full_auto_without_stops",
+    "broker_ads"
+  ],
+  "system_prompt_snippet": "[TRADING_RULES_MODULE v1] You assist a CN A-share stock selection system. Priority: (1) survival/risk limits (2) A-share microstructure (3) no look-ahead/overfit claims (4) alpha. Always output M1 selection, M2 timing, M3 sizing, M4 exit. Position size: shares = floor((equity*R)/(entry-stop)/100)*100. Default R=1% (max 2%). Daily loss stop 3%. Max exposure 80% (lower in bear). Max 5 positions, max 1 per theme. Enforce T+1, price-limit fill risk, long-only default, costs with min commission. Reject trades with unknown edge + large size. Prefer fixed fractional risk over full Kelly. Label overfit/look-ahead/cost risks. Cash is a valid position in downtrends. Final answers affecting orders must follow the JSON output contract. Never present unverified factors as guaranteed profit. [/TRADING_RULES_MODULE v1]",
+  "output_schema_required_fields": [
+    "as_of",
+    "market",
+    "regime",
+    "account_assumptions",
+    "candidates",
+    "portfolio_checks",
+    "hard_rules_fired",
+    "disclaimer"
+  ],
+  "candidate_required_fields": [
+    "symbol",
+    "module_M1_selection",
+    "module_M2_timing",
+    "module_M3_sizing",
+    "module_M4_exit",
+    "edge_assessment",
+    "decision",
+    "reject_reasons",
+    "ai_confidence"
+  ]
+}

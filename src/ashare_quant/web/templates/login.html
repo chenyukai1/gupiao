@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>登录 - A股多策略选股系统</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📈</text></svg>">
+    <link rel="stylesheet" href="/static/style.css?v=20260726login2">
+</head>
+<body class="login-page">
+    <div class="login-shell">
+        <div class="login-panel">
+            <div class="login-brand">
+                <div class="login-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"
+                              d="M4 19V5m0 14h16M8 15l3-4 3 2 5-7"/>
+                    </svg>
+                </div>
+                <div>
+                    <p class="login-kicker">A-Share Quant</p>
+                    <h1>多策略选股系统</h1>
+                    <p class="login-sub">登录后查看选股、持仓、影子盘与回测</p>
+                </div>
+            </div>
+
+            <form class="login-form" method="post" action="/login" autocomplete="on">
+                <input type="hidden" name="next" value="{{ next_url }}">
+
+                {% if error %}
+                <div class="login-alert" role="alert">{{ error }}</div>
+                {% endif %}
+
+                {% if default_hint %}
+                <div class="login-hint">
+                    默认账号 <code>admin</code> / <code>admin123</code>，登录后请尽快修改
+                    <code>auth_config.json</code>。
+                </div>
+                {% endif %}
+
+                <label class="login-field">
+                    <span>用户名</span>
+                    <input type="text" name="username" required
+                           value="{{ username_value or 'admin' }}"
+                           placeholder="请输入用户名" autocomplete="username">
+                </label>
+
+                <label class="login-field">
+                    <span>密码</span>
+                    <input type="password" name="password" required autofocus
+                           placeholder="请输入密码" autocomplete="current-password">
+                </label>
+
+                <button type="submit" class="login-submit">进入系统</button>
+            </form>
+
+            <p class="login-foot">会话默认保持 7 天 · 仅本机配置账号</p>
+        </div>
+
+        <div class="login-side" aria-hidden="true">
+            <div class="login-side-card">
+                <h2>本地可控的研究台</h2>
+                <ul>
+                    <li>经典策略 + P 系列组合扫描</li>
+                    <li>持仓卖点与操作单</li>
+                    <li>P5 影子盘自动跟踪</li>
+                    <li>vectorbt / 事件驱动回测</li>
+                </ul>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
