@@ -96,8 +96,13 @@ function pollStatus() {
                 renderStrategyList(data.strategies);
                 renderStats(data.stats);
                 document.getElementById('headerDate').textContent = `数据截止: ${data.max_date}`;
+                const headerDateMobile = document.getElementById('headerDateMobile');
+                if (headerDateMobile) headerDateMobile.textContent = `数据截止: ${data.max_date}`;
                 document.getElementById('headerStats').textContent =
                     `${data.stats.total_stocks} 只股票 | 耗时 ${data.stats.elapsed}s`;
+                const headerStatsMobile = document.getElementById('headerStatsMobile');
+                if (headerStatsMobile) headerStatsMobile.textContent =
+                    `${data.stats.total_stocks} 只 | ${data.stats.elapsed}s`;
                 const btEnd = document.getElementById('btEnd');
                 if (btEnd && data.max_date) btEnd.value = data.max_date;
                 document.getElementById('loadingScreen').classList.add('hidden');
@@ -155,6 +160,7 @@ function renderStats(stats) {
 
 // ── 选择策略 ──
 function selectStrategy(id) {
+    closeSidebar();
     // 高亮侧边栏
     document.querySelectorAll('.strategy-card').forEach(el => el.classList.remove('active'));
     document.querySelector(`.strategy-card[data-id="${id}"]`)?.classList.add('active');
@@ -259,6 +265,7 @@ function selectStrategyPanelOnly() {
 
 // ── 多策略交叉 ──
 function showCross(min) {
+    closeSidebar();
     min = min || 3;
     document.querySelectorAll('.strategy-card').forEach(el => el.classList.remove('active'));
     hideP4StreakBar();
@@ -914,6 +921,7 @@ function updateFavCount() {
 }
 
 function showFavorites() {
+    closeSidebar();
     const favs = getFavorites();
     if (!favs.length) {
         alert('还没有自选股,点击股票详情里的"加入自选"添加');
@@ -1485,3 +1493,39 @@ function renderBtChart(data) {
     window.addEventListener('resize', _btResizeHandler);
 }
 
+// ── 移动端布局 ──
+function toggleSidebar() {
+    document.body.classList.toggle('sidebar-open');
+    closeHeaderMenu();
+}
+
+function closeSidebar() {
+    document.body.classList.remove('sidebar-open');
+}
+
+function toggleHeaderMenu() {
+    const menu = document.getElementById('headerMenu');
+    if (!menu) return;
+    menu.classList.toggle('hidden');
+    closeSidebar();
+}
+
+function closeHeaderMenu() {
+    const menu = document.getElementById('headerMenu');
+    if (menu) menu.classList.add('hidden');
+}
+
+document.addEventListener('click', (e) => {
+    const menu = document.getElementById('headerMenu');
+    const btn = document.getElementById('btnHeaderMenu');
+    if (!menu || menu.classList.contains('hidden')) return;
+    if (menu.contains(e.target) || (btn && btn.contains(e.target))) return;
+    closeHeaderMenu();
+});
+
+window.addEventListener('resize', () => {
+    if (window.innerWidth > 900) {
+        closeSidebar();
+        closeHeaderMenu();
+    }
+});

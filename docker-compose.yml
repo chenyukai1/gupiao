@@ -18,6 +18,8 @@ services:
       ASHARE_QUANT_AI_CONFIG: /app/ai_config.json
       ASHARE_QUANT_HOST: 0.0.0.0
       ASHARE_QUANT_PORT: "5000"
+      ASHARE_QUANT_UPDATE_HOUR: "15"
+      ASHARE_QUANT_UPDATE_MINUTE: "10"
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
     volumes:

@@ -74,8 +74,9 @@ python -m ashare_quant --help
 ## 6. 注意
 
 - `a_stock.db` 很大, 首次建议 `rsync`/`scp` 单独传, 别塞进 git
-- 系统时区建议 `Asia/Shanghai` (定时 15:30 更新按上海时间)
+- 系统时区建议 `Asia/Shanghai` (定时 15:10 更新按上海时间)
 - 当前用 Flask 内置服务器 + systemd 单进程, 足够本系统单用户使用
 - 依赖含 `vectorbt`/`numba`, 安装可能较久; 服务器内存建议 >= 4GB
 - 安全: 不要把未鉴权 Web 裸奔到公网; 至少防火墙只放行自己 IP, 或上 Nginx 基础认证/VPN
+
 

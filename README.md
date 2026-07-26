@@ -72,7 +72,7 @@ http://localhost:5000
 python -m ashare_quant update-db
 ```
 
-默认会更新日 K 线和基本面。工作日 15:30 也会由应用自动更新一次。
+默认会更新日 K 线和基本面。工作日 15:10 也会由应用自动更新一次。
 
 ## 配置与密钥
 
@@ -367,4 +367,5 @@ python -m ashare_quant fetch-all
 ### 4. `vectorbt` / `numba` 安装报错怎么办
 
 这是回测依赖问题，通常和本地 Python 环境有关。选股和 Web 功能可以先跑，回测再单独排查依赖。
+
 

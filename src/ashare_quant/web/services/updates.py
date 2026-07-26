@@ -185,18 +185,22 @@ def run_kline_update():
 
 
 def setup_scheduler():
-    """启动 APScheduler: 工作日 15:30 CST 自动更新K线"""
+    """启动 APScheduler: 工作日自动更新K线 (默认 15:10 CST, 可用环境变量覆盖)。"""
     global scheduler
     if not AUTO_UPDATE_ENABLED:
         return
     try:
+        import os
         from apscheduler.schedulers.background import BackgroundScheduler
         from apscheduler.triggers.cron import CronTrigger
+
+        hour = int(os.environ.get("ASHARE_QUANT_UPDATE_HOUR", "15"))
+        minute = int(os.environ.get("ASHARE_QUANT_UPDATE_MINUTE", "10"))
         scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
-        # 周一到周五 15:30 拉收盘数据
+        # 周一到周五定时拉收盘/最新日线
         scheduler.add_job(
             _scheduled_update,
-            CronTrigger(day_of_week="mon-fri", hour=15, minute=30),
+            CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute),
             id="auto_update",
             replace_existing=True,
         )
@@ -208,7 +212,10 @@ def setup_scheduler():
             replace_existing=True,
         )
         scheduler.start()
-        print("  自动更新调度器已启动 (工作日 15:30 CST + 每月首个周六 09:00 参数再校准)")
+        print(
+            f"  自动更新调度器已启动 (工作日 {hour:02d}:{minute:02d} CST"
+            " + 每月首个周六 09:00 参数再校准)"
+        )
     except Exception as e:
         print(f"  调度器启动失败: {e}")
 

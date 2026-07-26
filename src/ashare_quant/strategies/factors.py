@@ -21,6 +21,24 @@ COL_VALUATION = "\u4f30\u503c\u5206"
 COL_RISK = "\u98ce\u9669\u6263\u5206"
 COL_DEV_MA60 = "\u504f\u79bbMA60%"
 
+# P4 默认排除的行业关键词 (红利/金融地产拖累段, 进攻成长动量不合适)
+P4_EXCLUDE_INDUSTRY_KW = [
+    "货币金融",
+    "煤炭开采",
+    "房地产",
+    "医药制造",
+    "酒、饮料",
+    "黑色金属冶炼",
+    "电力、热力",
+    "道路运输",
+    "石油和天然气开采",
+    "燃气生产",
+]
+
+# 选股默认流动性门槛 (元/日, 20日均额)
+# 过严会剔掉中小盘弹性股; 10M 兼顾可成交与覆盖面
+DEFAULT_MIN_AVG_AMOUNT = 10_000_000.0
+
 
 def safe_num(value, default=0.0):
     try:
@@ -33,6 +51,27 @@ def safe_num(value, default=0.0):
 
 def clamp(value, low, high):
     return max(low, min(high, value))
+
+
+def is_st_name(name):
+    return "ST" in (name or "").upper()
+
+
+def industry_excluded(industry, keywords=None):
+    if not industry:
+        return False
+    kws = P4_EXCLUDE_INDUSTRY_KW if keywords is None else keywords
+    return any(kw in industry for kw in kws)
+
+
+def passes_liquidity(ind, min_avg_amount=DEFAULT_MIN_AVG_AMOUNT):
+    """有 amount_ma20 时强制门槛; 无字段则放行 (兼容旧缓存)。"""
+    if min_avg_amount is None or min_avg_amount <= 0:
+        return True
+    amt = ind.get("amount_ma20")
+    if amt is None:
+        return True
+    return safe_num(amt) >= float(min_avg_amount)
 
 
 def risk_penalty(ind):
@@ -84,6 +123,10 @@ def volume_momentum_score(ind):
             score -= (dev - 45) * 0.8
         elif dev < -10:
             score -= 5
+    # 短线急拉软扣分, 避免纯追涨 (不做硬剔除)
+    chg5 = ind.get("chg_5d")
+    if chg5 is not None and float(chg5) > 20:
+        score -= min(10.0, (float(chg5) - 20) * 0.5)
     return score
 
 
@@ -106,8 +149,18 @@ def _ma60_dev(ind):
     return (price / ma60 - 1) * 100
 
 
-def p4_aggressive_breakdown(ind, industry_median=0.0, benchmark_mom=None):
+def p4_aggressive_breakdown(
+    ind,
+    industry_median=0.0,
+    benchmark_mom=None,
+    min_avg_amount=DEFAULT_MIN_AVG_AMOUNT,
+):
     """Return factor scores for the aggressive P4 candidate, or None if rejected.
+
+    设计原则 (2026-07 本地回测校准):
+    - 硬过滤只做“坏票卫生”: 亏损/低ROE/负动量/深跌MA60/低流动性
+    - 短线过热、极端乖离、高动量用软扣分, 不做硬杀 (硬杀会显著伤害进攻弹性)
+    - 买点追高控制交给 P5 buy_trigger, 选股层不过度二次阉割
 
     benchmark_mom: 基准指数(沪深300)60日动量%. 提供时相对强度=个股-指数 (更标准);
                    为 None 时退回行业中位数口径 (兼容旧调用)。
@@ -122,6 +175,8 @@ def p4_aggressive_breakdown(ind, industry_median=0.0, benchmark_mom=None):
         return None
     if dev_ma60 is None or dev_ma60 < -5:
         return None
+    if not passes_liquidity(ind, min_avg_amount=min_avg_amount):
+        return None
 
     mom = float(mom)
     np_yoy = safe_num(ind.get("np_yoy"))
@@ -130,17 +185,30 @@ def p4_aggressive_breakdown(ind, industry_median=0.0, benchmark_mom=None):
     pb = ind.get("pb")
     vol_today = safe_num(ind.get("vol_today"))
     vol_ma5 = safe_num(ind.get("vol_ma5"))
+    chg3 = ind.get("chg_3d")
+    chg5 = ind.get("chg_5d")
+    mom20 = ind.get("momentum_20d")
 
-    quality = clamp(roe * 0.8, 0, 26) + clamp(max(0, gm) * 0.12, 0, 7)
-    growth = clamp(np_yoy * 0.45, -8, 34) + clamp(rev_yoy * 0.12, -4, 10)
+    # 质量/成长略抬, 但动量主体接近原版, 保留进攻弹性
+    quality = clamp(roe * 0.82, 0, 27) + clamp(max(0, gm) * 0.13, 0, 7.5)
+    growth = clamp(np_yoy * 0.46, -8, 35) + clamp(rev_yoy * 0.13, -4, 11)
 
     volume_bonus = 0.0
     if vol_ma5 > 0 and vol_today > 0:
         volume_bonus = clamp((vol_today / vol_ma5 - 1) * 4, -5, 8)
-    momentum = clamp(mom * 0.65, 0, 42) + volume_bonus
+    momentum = clamp(mom * 0.63, 0, 42) + volume_bonus
+    # 极高动量软扣 (非硬剔除), 避免只靠暴涨排第一
+    if mom > 80:
+        momentum -= clamp((mom - 80) * 0.18, 0, 8)
+    if mom20 is not None:
+        m20 = float(mom20)
+        if m20 > 0:
+            momentum += clamp(m20 * 0.08, 0, 4)
+        elif m20 < -10:
+            momentum -= clamp((-m20 - 10) * 0.15, 0, 5)
 
     rel_base = benchmark_mom if benchmark_mom is not None else industry_median
-    rel_strength = clamp((mom - rel_base) * 0.7, -8, 22)
+    rel_strength = clamp((mom - rel_base) * 0.68, -8, 22)
 
     valuation = 0.0
     if pe and pe > 0:
@@ -150,11 +218,16 @@ def p4_aggressive_breakdown(ind, industry_median=0.0, benchmark_mom=None):
     if pb and pb > 0:
         valuation += clamp((6 - pb) * 0.8, -6, 6)
 
+    # 过热以软扣分为主: 阈值比 v1 硬过滤更宽松
     overheat = 0.0
     if dev_ma60 > 55:
-        overheat += clamp((dev_ma60 - 55) * 0.6, 0, 25)
+        overheat += clamp((dev_ma60 - 55) * 0.55, 0, 22)
     if vol_ma5 > 0 and vol_today > 0 and vol_today / vol_ma5 > 4:
         overheat += clamp((vol_today / vol_ma5 - 4) * 4, 0, 12)
+    if chg5 is not None and float(chg5) > 20:
+        overheat += clamp((float(chg5) - 20) * 0.35, 0, 10)
+    if chg3 is not None and float(chg3) > 14:
+        overheat += clamp((float(chg3) - 14) * 0.4, 0, 8)
 
     risk = risk_penalty(ind)
     total = quality + growth + momentum + rel_strength + valuation - risk - overheat
@@ -195,21 +268,39 @@ def limit_by_industry(rows, top_n, max_per_industry=2):
     return rank_with_industry_cap(rows, top_n, max_per_industry)[:top_n]
 
 
-def p4_aggressive_rows(indicators, name_map, ind_map, top_n=0, max_per_industry=2,
-                       benchmark_mom=None):
-    industry_medians = ({} if benchmark_mom is not None
-                        else industry_momentum_medians(indicators, ind_map))
+def p4_aggressive_rows(
+    indicators,
+    name_map,
+    ind_map,
+    top_n=0,
+    max_per_industry=2,
+    benchmark_mom=None,
+    min_avg_amount=DEFAULT_MIN_AVG_AMOUNT,
+    exclude_industries=True,
+):
+    industry_medians = (
+        {} if benchmark_mom is not None else industry_momentum_medians(indicators, ind_map)
+    )
     rows = []
     for code, ind in indicators.items():
+        name = name_map.get(code, "")
+        if is_st_name(name):
+            continue
         industry = ind_map.get(code, "")
+        if exclude_industries and industry_excluded(industry):
+            continue
         breakdown = p4_aggressive_breakdown(
-            ind, industry_medians.get(industry, 0.0), benchmark_mom=benchmark_mom)
+            ind,
+            industry_medians.get(industry, 0.0),
+            benchmark_mom=benchmark_mom,
+            min_avg_amount=min_avg_amount,
+        )
         if not breakdown:
             continue
         mom = ind.get("momentum_60d")
         row = {
             COL_CODE: code,
-            COL_NAME: name_map.get(code, ""),
+            COL_NAME: name,
             COL_INDUSTRY: industry,
             COL_PRICE: ind.get("price"),
             COL_CHANGE: ind.get("change_pct"),
@@ -231,7 +322,9 @@ def p4_aggressive_rows(indicators, name_map, ind_map, top_n=0, max_per_industry=
         rows.append(row)
 
     rows.sort(key=lambda x: x[COL_SCORE], reverse=True)
-    ranked = rank_with_industry_cap(rows, min(top_n, len(rows)) if top_n > 0 else 10, max_per_industry)
+    ranked = rank_with_industry_cap(
+        rows, min(top_n, len(rows)) if top_n > 0 else 10, max_per_industry
+    )
     if top_n > 0:
         return ranked[:top_n]
     return ranked
@@ -253,6 +346,9 @@ def composite_factor_score(ind):
 
     risk = risk_penalty(ind) * 0.45
     dev = _ma60_dev(ind)
-    overheat = clamp((dev - 60) * 0.25, 0, 10) if dev is not None else 0
+    overheat = clamp((dev - 50) * 0.3, 0, 12) if dev is not None else 0
+    chg5 = ind.get("chg_5d")
+    if chg5 is not None and float(chg5) > 18:
+        overheat += min(8.0, (float(chg5) - 18) * 0.4)
     score = 28 + quality + growth + momentum + valuation - risk - overheat
     return round(clamp(score, 0, 100), 2)

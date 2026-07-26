@@ -46,6 +46,21 @@ TOP_N = 50  # 策略#12/#13 返回固定数量
 # ===================== 策略函数 =====================
 # 统一返回: list of dict, 每个dict包含 code + 策略特有字段
 
+
+def _eligible_stock(code, ind, name_map, min_amount=5_000_000.0):
+    """经典策略通用质量门槛: 非ST + 基础流动性。"""
+    name = name_map.get(code, "")
+    if sf.is_st_name(name):
+        return False
+    if not sf.passes_liquidity(ind, min_avg_amount=min_amount):
+        return False
+    # 涨停追高票不进技术突破类候选 (回归类策略自行决定)
+    chg = ind.get("change_pct")
+    if chg is not None and float(chg) >= 9.8:
+        return False
+    return True
+
+
 def _base_row(code, ind, name_map, ind_map):
     """构建基础行"""
     return {
@@ -65,6 +80,8 @@ def strategy_01_ma_bull(indicators, name_map, ind_map):
     """均线多头排列: MA5>MA10>MA20>MA60, 价格>MA5"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         ma5, ma10, ma20, ma60 = ind["ma5"], ind["ma10"], ind["ma20"], ind["ma60"]
         if ma5 and ma10 and ma20 and ma60 and ma5 > ma10 > ma20 > ma60 and ind["price"] > ma5:
             row = _base_row(code, ind, name_map, ind_map)
@@ -73,8 +90,11 @@ def strategy_01_ma_bull(indicators, name_map, ind_map):
             row["MA20"] = round(ma20, 2)
             row["MA60"] = round(ma60, 2)
             row["MA5偏离%"] = round((ind["price"] / ma5 - 1) * 100, 2)
+            # 偏离过大视为追高, 排序偏好温和多头
+            if row["MA5偏离%"] > 12:
+                continue
             results.append(row)
-    results.sort(key=lambda x: x["MA5偏离%"], reverse=True)
+    results.sort(key=lambda x: x["MA5偏离%"])
     return results
 
 
@@ -82,6 +102,8 @@ def strategy_02_macd_golden(indicators, name_map, ind_map):
     """MACD金叉趋势: DIF上穿DEA + 价格>MA60"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         if (ind["dif_prev"] is not None and ind["dea_prev"] is not None
                 and ind["dif"] is not None and ind["dea"] is not None
                 and ind["ma60"] is not None
@@ -102,6 +124,8 @@ def strategy_03_boll_mid_breakout(indicators, name_map, ind_map):
     """布林带突破中轨: 前日close<前日中轨, 当日close>当日中轨"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         bm = ind["boll_mid"]
         pbm = ind["prev_boll_mid"]
         if bm and pbm and ind["prev_close"] < pbm and ind["price"] > bm:
@@ -122,6 +146,8 @@ def strategy_04_rsi_oversold(indicators, name_map, ind_map):
     """RSI超卖反弹: RSI<30 + 收阳线"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         if ind["rsi14"] is not None and ind["rsi14"] < 30 and ind["is_yang"]:
             row = _base_row(code, ind, name_map, ind_map)
             row["RSI14"] = ind["rsi14"]
@@ -134,6 +160,8 @@ def strategy_05_boll_lower_rebound(indicators, name_map, ind_map):
     """布林下轨反弹: low<=下轨, close>下轨, 收阳"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         bl = ind["boll_lower"]
         if bl and ind["low"] <= bl and ind["price"] > bl and ind["is_yang"]:
             boll_pos = None
@@ -152,6 +180,8 @@ def strategy_06_bias_oversold(indicators, name_map, ind_map):
     """乖离率超卖: BIAS(20) < -10%"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         if ind["bias20"] is not None and ind["bias20"] < -10:
             row = _base_row(code, ind, name_map, ind_map)
             row["BIAS20"] = ind["bias20"]
@@ -165,6 +195,8 @@ def strategy_07_volume_breakout(indicators, name_map, ind_map):
     """放量突破: 量>5日均量×2 + 创20日新高 + 价格>5"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         vm5 = ind["vol_ma5"]
         h20 = ind["high_20d"]
         if (vm5 > 0 and h20 and ind["price"] > 5
@@ -184,6 +216,8 @@ def strategy_08_volume_shrink(indicators, name_map, ind_map):
     """缩量回调: 回踩MA20(±2%) + 近5日量/前5日量<0.6"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         ma20 = ind["ma20"]
         vs = ind["vol_shrink"]
         if ma20 and ma20 > 0 and vs is not None and vs < 0.6:
@@ -202,6 +236,8 @@ def strategy_09_graham(indicators, name_map, ind_map):
     """格雷厄姆价值: PE<15, PB<1.5, 净利润>0"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         pe = ind.get("pe")
         pb = ind.get("pb")
         ni = ind.get("ni")
@@ -218,6 +254,8 @@ def strategy_10_peg(indicators, name_map, ind_map):
     """PEG成长: PEG<1, PE<50, 利润正增长"""
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         pe = ind.get("pe")
         np_yoy = ind.get("np_yoy")
         if (pe and pe > 0 and pe < 50
@@ -242,6 +280,8 @@ def strategy_11_quality(indicators, name_map, ind_map):
     """
     results = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         roe = ind.get("roe")
         gm = ind.get("gm")
         ni = ind.get("ni")
@@ -282,6 +322,8 @@ def strategy_12_momentum_quality(indicators, name_map, ind_map):
     """
     candidates = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         mom = ind.get("momentum_60d")
         roe = ind.get("roe")
         if mom is None or not (roe and roe > 10):
@@ -322,6 +364,8 @@ def strategy_13_low_vol_quality(indicators, name_map, ind_map):
     """低波动+高ROE: 60日波动率最低Top50 + ROE>10%"""
     candidates = []
     for code, ind in indicators.items():
+        if not _eligible_stock(code, ind, name_map):
+            continue
         vol = ind.get("volatility_60d")
         roe = ind.get("roe")
         ni = ind.get("ni")
